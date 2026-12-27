@@ -1,3 +1,4 @@
+import threading
 from dataclasses import replace
 
 import pytest
@@ -6,6 +7,7 @@ from nacl.signing import SigningKey
 from dosentelefon.device import Device, set_up
 from dosentelefon.envelope import Message
 from dosentelefon.roles import Role, RoleList, sign_list
+from tests.carriers.webdav_server import make_server
 from tests.memory_carrier import MemoryCarrier
 from tests.samples import DAY, NOW
 
@@ -69,3 +71,14 @@ def walle(devices, carriers):
 @pytest.fixture
 def robots(devices, carriers):
     return replace(devices["robots"], carriers=carriers)
+
+
+@pytest.fixture
+def server(tmp_path):
+    root = tmp_path / "served"
+    root.mkdir()
+    server = make_server(root)
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+    yield server
+    server.shutdown()
+    server.server_close()

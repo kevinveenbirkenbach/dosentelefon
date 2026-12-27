@@ -1,7 +1,7 @@
 # dosentelefon
 
-Dosentelefon is a small Python library with which roles, such as an agent on a laptop and one on a
-small computer at home, write each other messages that are signed and sealed. The messages travel
+Dosentelefon is a small Python library and a command with which roles, such as an agent on a laptop
+and one on a small computer at home, write each other messages that are signed and sealed. The messages travel
 over any carrier that can store files, and a list signed by you says who is who and who may write
 to whom.
 
@@ -72,6 +72,222 @@ for message in messages:
 
 It prints `anna writes: Hello Ben`.
 
+## Your first message with the command
+
+This way needs no Python. Copy the blocks one after the other into one terminal. Both roles live on
+your computer here again, and a plain folder is the carrier.
+
+Start in the folder that holds `venv`. Make the keys of the owner of the list, which is you, and of
+both roles. Each call writes a private key into a new file and prints the public key. To start
+again later, delete the folder `first`.
+
+```bash
+source venv/bin/activate
+mkdir first
+cd first
+owner=$(dosentelefon keys new owner.key)
+anna=$(dosentelefon keys new anna.key)
+ben=$(dosentelefon keys new ben.key)
+```
+
+Write the list of roles and sign it. From the day `ends` on, a role counts no more.
+
+```bash
+cat > roles.toml <<END
+number = 1
+
+[roles.anna]
+key = "$anna"
+carriers = ["desk"]
+may_write_to = ["ben"]
+ends = 2030-12-31
+
+[roles.ben]
+key = "$ben"
+carriers = ["desk"]
+may_write_to = ["anna"]
+ends = 2030-12-31
+END
+dosentelefon list sign roles.toml --key owner.key --out roles.list
+```
+
+Write the settings file of each role. Only your user may read it, else the command refuses it.
+
+```bash
+for role in anna ben; do
+cat > $role.toml <<END
+role = "$role"
+folder = "$role"
+key_file = "$role.key"
+
+[carriers.desk]
+kind = "folder"
+path = "desk"
+END
+chmod 600 $role.toml
+dosentelefon setup --settings $role.toml roles.list --owner $owner
+done
+```
+
+Make the folder in which the two meet. Then Anna writes to Ben.
+
+```bash
+mkdir -p desk/anna-ben
+echo "Hello Ben" | dosentelefon send --settings anna.toml ben --kind message --lives 1d
+dosentelefon deliver --settings anna.toml
+dosentelefon read --settings ben.toml
+```
+
+The last call prints the message and the line that takes it as done. Your times and your id differ:
+
+```text
+anna writes, message 1, 2026-12-27T17:31:07Z, lives until 2026-12-28T17:31:07Z:
+  | Hello Ben
+  When it is done: dosentelefon confirm --settings ben.toml anna e638cf1b02f1d2db7d5ce2ce72ef2dc9
+```
+
+Run that last line. After it `dosentelefon read --settings ben.toml` says `nothing new`. For an
+answer swap the names: `send --settings ben.toml anna`, `deliver` for Ben and `read` for Anna.
+
+### On two computers
+
+Each role runs `keys new` on its own computer and gives you the public key only. You sign the list
+and give everybody the signed list and your own public key. Each role writes its settings file and
+runs `setup`. The folder `anna-ben` has to lie where both reach it, see [Carriers](#carriers).
+
+To change the list, edit `roles.toml`, raise its `number` by one and sign it into a new file. Then
+run `dosentelefon list replace --settings FILE LIST` on every device.
+
+## The command
+
+| Call | What it does |
+| --- | --- |
+| `keys new FILE` | makes a key pair, keeps the private key in `FILE` and prints the public key |
+| `list sign ROLES --key FILE --out LIST` | signs a list of roles with the key of the owner |
+| `list show LIST --owner KEY` | checks a signed list and prints it |
+| `list replace LIST` | takes a newer list on this device and refuses an older one |
+| `setup LIST --owner KEY` | makes the folder of this device |
+| `send ROLE --kind KIND --lives TIME` | keeps the text from standard input until `deliver` |
+| `deliver` | hands over all that waits |
+| `read` | prints new messages and gaps, with `--json` one object per line |
+| `confirm SENDER ID` | takes one message as done; `read` never does that by itself |
+| `status` | shows what waits, which carriers answer and when the role ends |
+| `handle --seconds NUMBER PROGRAM` | gives each new message to a program, see below |
+
+All calls except `keys new`, `list sign` and `list show` also need `--settings FILE`, the settings
+file of the device. `KIND` is one of the kinds named in [How it works](#how-it-works). `TIME` is a
+number with `s`, `m`, `h` or `d`, such as `90m`, and at most `7d`. In a new terminal run
+`source venv/bin/activate` first.
+
+`send` takes the text from a pipe, as in `echo "Hello" |`, or from a file with `< FILE`. Without
+both, type the text and end it with Enter and Ctrl+D. The text of a question ends with its choices,
+at least two, each on a line that starts with `- `.
+
+**For people** `read` shows hidden control characters as text, such as `\x1b`, so that a message
+cannot steer your terminal. It puts a bar before each line of a text. **For programs** `--json`
+keeps the exact text. An object has the `type` `message` or `gap`. A gap means that messages with
+these numbers are missing.
+
+Two calls at the same time do not disturb each other: the second one waits up to five minutes. Only a
+second `handle` is refused at once.
+
+### Settings
+
+```toml
+role = "ben"
+folder = "ben"
+key_file = "ben.key"
+
+[carriers.desk]
+kind = "folder"
+path = "/mnt/desk"
+
+[carriers.cloud]
+kind = "webdav"
+address = "https://cloud.example/remote.php/dav/files/ben/dosentelefon"
+user = "ben"
+password_file = "cloud.password"
+```
+
+The names of the carriers are those of the list. A path that does not start with `/` or `~` starts
+at the folder of the settings file. Nobody but your user may read the settings, the key file and the
+password file: `chmod 600 FILE`.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Done. |
+| 2 | Wrong use: the call, the settings or a file it names is not right. Correct it first. |
+| 3 | Refused: a check said no, the disk took nothing, another call was busy for too long, or the program of `handle` failed. |
+| 4 | No new message. Only `read` and `handle` say so. `read` may still print a gap. |
+| 5 | A carrier is down. Check that its folder or server is there, then call again. A message waits until its time is over. |
+
+Any other code is a fault of the program or a signal that stopped it. The reason stands on standard error. `read` ends with 0
+when it has a message, even if another carrier is down.
+
+## A program for each message
+
+`handle` gives each new message to a program of yours. The program gets the line of `read --json` on
+standard input, never as an argument. When it ends with 0, the message is confirmed. When it fails,
+the next message has its turn, and the failed one comes again with the next call. A call that goes on
+for long gives it again itself, after a minute at least. A program that takes over `--seconds` is
+stopped with all it started and counts as failed. The senders take turns. A message that was
+confirmed meanwhile, or whose sender lost the right, is not given. This is checked right before the
+program starts; a list you replace after that counts from the next message on.
+
+After a crash a message can come twice; its `id` tells you. Your program gets messages only; a gap
+is written to standard error.
+
+On Linux, systemd can call `deliver` and `handle` every minute. Each has its own timer, so an answer
+goes out while your program still works. This needs `venv` and `dosentelefon` in your home folder and
+the settings of your role in a fixed place. Make the folder for them with
+`mkdir -p ~/.config/dosentelefon` and save them there as `settings.toml`. For Ben of the first
+message the file is:
+
+```toml
+role = "ben"
+folder = "~/first/ben"
+key_file = "~/first/ben.key"
+
+[carriers.desk]
+kind = "folder"
+path = "~/first/desk"
+```
+
+Save a first program as `~/on-message`. It adds each message to a file that only your user can open:
+
+```sh
+#!/bin/sh
+umask 077
+cat >> "$HOME/messages.jsonl"
+```
+
+The file keeps every text in the clear until you delete it. Is it there already? Then close it for
+others with `chmod 600 ~/messages.jsonl`.
+
+Then start the timers:
+
+```bash
+cd ~
+chmod 600 ~/.config/dosentelefon/settings.toml
+chmod u+x ~/on-message
+mkdir -p ~/.config/systemd/user
+cp dosentelefon/systemd/dosentelefon-* ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now dosentelefon-deliver.timer dosentelefon-handle.timer
+```
+
+Send Ben a message as above. Within a minute it stands in `~/messages.jsonl`.
+
+- Your program has another name? Change it in the line `ExecStart` of
+  `~/.config/systemd/user/dosentelefon-handle.service` and run `systemctl --user daemon-reload`.
+- `journalctl --user -u 'dosentelefon-*'` shows what happened. systemd puts words of its own behind
+  the exit codes, such as `NOTIMPLEMENTED` behind 3. They mean nothing here.
+- `systemctl --user --failed` names `dosentelefon-deliver` while messages cannot be handed over.
+- `loginctl enable-linger` lets the timers run while you are logged out.
+- `systemctl --user disable --now dosentelefon-deliver.timer dosentelefon-handle.timer` stops them.
+
 ## How it works
 
 1. `send` checks the message and keeps it on disk. `deliver` signs it, seals it and hands it to the
@@ -103,7 +319,8 @@ there does not swallow a message. Make it a real folder: a link in its place is 
 
 Your own carrier is any object with `put`, `list`, `fetch` and `remove`, as `dosentelefon.carrier`
 describes them. `put`, `list` and `remove` raise `CarrierDown` when the store fails. `fetch` raises
-`Refused` for a file it cannot give, and `CarrierDown` when nothing answers.
+`Refused` for a file it cannot give, or its kind `NotGiven` when the file may be good and the store
+failed, and `CarrierDown` when nothing answers.
 
 ## What it does not protect against
 
@@ -124,8 +341,9 @@ describes them. `put`, `list` and `remove` raise `CarrierDown` when the store fa
 - **A device that does not get the new list goes on with the old one.** The expiry of each role
   limits this.
 - **The folder of a device holds waiting messages in the clear.** Only your user can open it. One
-  program at a time may use it.
-- **Private keys are yours to keep.** The library never writes them anywhere.
+  program at a time may use it. The command waits for its turn by itself.
+- **Private keys are yours to keep.** The library never writes them anywhere. Only `keys new` writes
+  one, into the file you name.
 
 ## Development
 

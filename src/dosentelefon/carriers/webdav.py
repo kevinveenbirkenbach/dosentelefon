@@ -1,20 +1,29 @@
 import re
 from base64 import b64encode
-from http.client import HTTPConnection, HTTPResponse, HTTPSConnection, LineTooLong
+from http.client import (
+    HTTPConnection,
+    HTTPException,
+    HTTPResponse,
+    HTTPSConnection,
+    LineTooLong,
+)
 from socket import SHUT_RDWR
 from threading import Timer
+from time import monotonic
 from types import SimpleNamespace
 from urllib.parse import unquote, urlsplit
 from xml.etree import ElementTree
 
 from dosentelefon.carrier import last_names
 from dosentelefon.envelope import MOST_BYTES
-from dosentelefon.errors import CarrierDown, Refused
+from dosentelefon.errors import CarrierDown, NotGiven, Refused
 
 SECONDS = 30
 MOST_LISTING = 8 * 1024 * 1024
 MOST_HEAD = 32 * 1024
+NO_FILE = (404, 405, 501)
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
+WANTED = re.compile(rb"(?:content-length|transfer-encoding):", re.IGNORECASE)
 HREF = re.compile(rb"<(?:[\w.-]+:)?href(?:\s[^<>]*)?>([^<]*)<")
 
 
@@ -27,15 +36,21 @@ def demand(good: tuple[int, ...], answer: tuple[int, bytes]) -> bytes:
 
 class ShortHead(HTTPResponse):
     def begin(self) -> None:
-        file, size = self.fp, 0
+        file, size, is_status = self.fp, 0, True
 
         def readline(most: int) -> bytes:
-            nonlocal size
-            line = file.readline(most)
-            size += len(line)
-            if size > MOST_HEAD:
-                raise LineTooLong("the head")
-            return line
+            nonlocal size, is_status
+            while True:
+                line = file.readline(most)
+                size += len(line)
+                if size > MOST_HEAD:
+                    raise LineTooLong("the head")
+                text = line.removesuffix(b"\n").removesuffix(b"\r")
+                if b"\r" in text or not (line or is_status):
+                    raise HTTPException("the head has a stray end")
+                if is_status or not text or WANTED.match(text):
+                    is_status = not text
+                    return line
 
         self.fp = SimpleNamespace(readline=readline, close=file.close)
         try:
@@ -58,6 +73,12 @@ class WebdavCarrier:
             raise ValueError("the address needs https")
         if "@" in parts.netloc:
             raise ValueError("the address must not hold a user or a password")
+        try:
+            usable = parts.port != 0
+        except ValueError:
+            usable = False
+        if not usable:
+            raise ValueError("the port of the address must be a number up to 65535")
         self._parts = parts
         self._login = "Basic " + b64encode(f"{user}:{password}".encode()).decode()
 
@@ -73,6 +94,7 @@ class WebdavCarrier:
         try:
             connection.connect()
             limit = Timer(SECONDS, connection.sock.shutdown, [SHUT_RDWR])
+            end = monotonic() + SECONDS
             limit.start()
             try:
                 connection.request(
@@ -82,10 +104,12 @@ class WebdavCarrier:
                 size = answer.readinto(buffer)
             finally:
                 limit.cancel()
-        except Exception as error:  # noqa: BLE001
+        except (HTTPException, OSError, ValueError) as error:
             raise CarrierDown(f"no answer: {type(error).__name__}") from None
         finally:
             connection.close()
+        if monotonic() >= end:
+            raise CarrierDown("it is too slow")
         if size <= most and answer.length:
             raise CarrierDown("the answer was cut off")
         return answer.status, bytes(buffer[:size])
@@ -116,7 +140,8 @@ class WebdavCarrier:
     def fetch(self, box: str, name: str) -> bytes:
         status, data = self._ask("GET", f"{box}/{name}", b"", {})
         if status != 200:
-            raise Refused(f"the server answered {status}")
+            kind = Refused if status in NO_FILE else NotGiven
+            raise kind(f"the server answered {status}")
         if len(data) > MOST_BYTES:
             raise Refused("the file is over 64 KiB")
         return data

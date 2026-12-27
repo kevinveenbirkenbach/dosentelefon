@@ -7,7 +7,7 @@ import pytest
 from dosentelefon.carriers import webdav
 from dosentelefon.carriers.webdav import WebdavCarrier
 from dosentelefon.envelope import MOST_BYTES
-from dosentelefon.errors import CarrierDown, Refused
+from dosentelefon.errors import CarrierDown, NotGiven, Refused
 from tests.carriers.webdav_server import PASSWORD, USER
 
 HEAD = b"HTTP/1.1 %s\r\n"
@@ -48,9 +48,10 @@ def test_a_password_never_goes_out_without_https(address):
         WebdavCarrier(address, USER, PASSWORD)
 
 
-def test_an_address_with_a_password_is_refused_without_showing_it():
+@pytest.mark.parametrize("server", ["@cloud.example", ""])
+def test_an_address_with_a_password_is_refused_without_showing_it(server):
     with pytest.raises(ValueError) as caught:
-        WebdavCarrier(f"https://{USER}:{PASSWORD}@cloud.example/dav", USER, PASSWORD)
+        WebdavCarrier(f"https://{USER}:{PASSWORD}{server}/dav", USER, PASSWORD)
     assert PASSWORD not in str(caught.value)
 
 
@@ -211,3 +212,41 @@ def test_an_https_address_is_spoken_to_with_tls():
             WebdavCarrier(address, USER, PASSWORD).fetch("robots-walle", "robots-1")
         thread.join()
     assert first == [b"\x16"]
+
+
+def test_a_head_made_for_the_mail_parser_is_read_like_any_other(hostile):
+    head = b"Content-Type: multipart/mixed; boundary*=a; boundary*0=b\r\n"
+    head += b"Content-Length: 3\r\n\r\n"
+    carrier = hostile([HEAD % b"200 OK" + head + b"one"], 0)
+    assert carrier.fetch("robots-walle", "robots-1") == b"one"
+
+
+@pytest.mark.parametrize(
+    ("status", "kind"),
+    [
+        (b"404 Not Found", Refused),
+        (b"405 This is a folder", Refused),
+        (b"501 This is a folder", Refused),
+        (b"503 Busy", NotGiven),
+    ],
+)
+def test_a_server_that_fails_is_told_from_a_file_that_is_gone(status, kind, hostile):
+    carrier = hostile([HEAD % status + b"Content-Length: 0\r\n\r\n"], 0)
+    with pytest.raises(Refused) as caught:
+        carrier.fetch("robots-walle", "robots-1")
+    assert caught.type is kind
+
+
+def test_a_head_that_was_cut_off_is_no_answer(hostile):
+    carrier = hostile([HEAD % b"200 OK" + b"Date: x\r\n"], 0)
+    with pytest.raises(CarrierDown, match="HTTPException"):
+        carrier.fetch("robots-walle", "robots-1")
+
+
+def test_a_listing_without_a_length_that_stalls_is_not_taken_as_whole(
+    hostile, monkeypatch
+):
+    monkeypatch.setattr(webdav, "SECONDS", 0.3)
+    head = HEAD % b"207 Multi-Status" + b"\r\n<href>/dav/robots-walle/</href>"
+    with pytest.raises(CarrierDown, match="too slow"):
+        hostile([head, *[b" "] * 40], 0.05).list("robots-walle", "robots-", "robots-~")
