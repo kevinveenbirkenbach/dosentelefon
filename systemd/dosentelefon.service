@@ -1,0 +1,8 @@
+[Unit]
+Description=Hand over and take in messages with dosentelefon
+
+[Service]
+Type=oneshot
+ExecStartPre=-%h/venv/bin/dosentelefon deliver --settings %h/.config/dosentelefon/settings.toml
+ExecStart=%h/venv/bin/dosentelefon handle --settings %h/.config/dosentelefon/settings.toml --seconds 300 %h/on-message
+SuccessExitStatus=4
