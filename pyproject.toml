@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dosentelefon"
+version = "0.1.0"
+description = "Signed and sealed messages between agents, over any carrier"
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "Kevin Veen-Birkenbach" }]
+requires-python = ">=3.11"
+dependencies = ["PyNaCl>=1.6.2"]
+
+[dependency-groups]
+test = ["pytest==9.2.0"]
+lint = ["ruff==0.17.8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

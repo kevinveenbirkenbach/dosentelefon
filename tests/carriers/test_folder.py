@@ -1,0 +1,41 @@
+import os
+
+import pytest
+
+from dosentelefon.carriers.folder import FolderCarrier
+from dosentelefon.errors import CarrierDown, Refused
+
+
+def test_a_pipe_or_a_folder_under_a_message_name_does_not_stop_the_reader(tmp_path):
+    box = tmp_path / "robots-walle"
+    box.mkdir()
+    os.mkfifo(box / "robots-1")
+    (box / "robots-2").mkdir()
+    for name in ("robots-1", "robots-2"):
+        with pytest.raises(Refused):
+            FolderCarrier(tmp_path).fetch("robots-walle", name)
+
+
+def test_a_link_under_a_message_name_leads_nowhere(tmp_path):
+    box = tmp_path / "robots-walle"
+    box.mkdir()
+    (tmp_path / "private").write_bytes(b"not for you")
+    (box / "robots-1").symlink_to(tmp_path / "private")
+    with pytest.raises(Refused):
+        FolderCarrier(tmp_path).fetch("robots-walle", "robots-1")
+
+
+def test_a_disk_that_is_not_there_counts_as_down(tmp_path):
+    carrier = FolderCarrier(tmp_path / "not-mounted")
+    with pytest.raises(CarrierDown):
+        carrier.put("robots-walle", "robots-1", b"one")
+    assert not (tmp_path / "not-mounted").exists()
+
+
+def test_folders_under_message_names_use_up_no_file_handles(tmp_path):
+    (tmp_path / "robots-walle" / "robots-1").mkdir(parents=True)
+    before = len(os.listdir("/dev/fd"))
+    for _ in range(20):
+        with pytest.raises(Refused):
+            FolderCarrier(tmp_path).fetch("robots-walle", "robots-1")
+    assert len(os.listdir("/dev/fd")) == before

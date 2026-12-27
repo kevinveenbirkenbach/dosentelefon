@@ -1,0 +1,213 @@
+import socket
+import threading
+import time
+
+import pytest
+
+from dosentelefon.carriers import webdav
+from dosentelefon.carriers.webdav import WebdavCarrier
+from dosentelefon.envelope import MOST_BYTES
+from dosentelefon.errors import CarrierDown, Refused
+from tests.carriers.webdav_server import PASSWORD, USER
+
+HEAD = b"HTTP/1.1 %s\r\n"
+CHUNKED = b"Transfer-Encoding: chunked\r\n\r\n"
+
+
+@pytest.fixture
+def hostile():
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def carrier_for(pieces, pause):
+        def serve():
+            peer, _ = listener.accept()
+            with peer:
+                try:
+                    for piece in pieces:
+                        peer.sendall(piece)
+                        time.sleep(pause)
+                    peer.shutdown(socket.SHUT_WR)
+                    while peer.recv(65536):
+                        pass
+                except OSError:
+                    pass
+
+        threading.Thread(target=serve, daemon=True).start()
+        port = listener.getsockname()[1]
+        return WebdavCarrier(f"http://127.0.0.1:{port}/dav", USER, PASSWORD)
+
+    yield carrier_for
+    listener.close()
+
+
+@pytest.mark.parametrize(
+    "address", ["http://cloud.example/dav", "ftp://127.0.0.1/dav", "cloud.example/dav"]
+)
+def test_a_password_never_goes_out_without_https(address):
+    with pytest.raises(ValueError, match="https"):
+        WebdavCarrier(address, USER, PASSWORD)
+
+
+def test_an_address_with_a_password_is_refused_without_showing_it():
+    with pytest.raises(ValueError) as caught:
+        WebdavCarrier(f"https://{USER}:{PASSWORD}@cloud.example/dav", USER, PASSWORD)
+    assert PASSWORD not in str(caught.value)
+
+
+def test_a_wrong_password_counts_as_down_and_is_not_shown(webdav_place):
+    address = f"http://{webdav_place.carrier._parts.netloc}/dav"
+    carrier = WebdavCarrier(address, USER, "a-wrong-one")
+    with pytest.raises(CarrierDown, match="401") as caught:
+        carrier.list("robots-walle", "robots-", "robots-~")
+    assert "a-wrong-one" not in str(caught.value) + repr(carrier)
+
+
+def test_a_switched_off_server_counts_as_down():
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        port = listener.getsockname()[1]
+    carrier = WebdavCarrier(f"http://127.0.0.1:{port}/dav", USER, PASSWORD)
+    with pytest.raises(CarrierDown, match="ConnectionRefusedError"):
+        carrier.put("robots-walle", "robots-1", b"one")
+
+
+def test_the_login_does_not_follow_a_redirect(hostile):
+    with socket.create_server(("127.0.0.1", 0)) as other:
+        other.settimeout(0.2)
+        target = b"Location: http://127.0.0.1:%d/\r\n" % other.getsockname()[1]
+        head = HEAD % b"302 Found" + target + b"Content-Length: 0\r\n\r\n"
+        with pytest.raises(Refused, match="302"):
+            hostile([head], 0).fetch("robots-walle", "robots-1")
+        with pytest.raises(TimeoutError):
+            other.accept()
+
+
+def test_an_answer_that_was_cut_off_is_no_message(hostile):
+    carrier = hostile([HEAD % b"200 OK" + b"Content-Length: 9\r\n\r\nhalf"], 0)
+    with pytest.raises(CarrierDown, match="cut off"):
+        carrier.fetch("robots-walle", "robots-1")
+
+
+def test_an_answer_in_pieces_is_read_whole(hostile):
+    pieces = [HEAD % b"200 OK" + b"Content-Length: 6\r\n\r\n", b"one", b"two"]
+    assert hostile(pieces, 0.05).fetch("robots-walle", "robots-1") == b"onetwo"
+    pieces = [HEAD % b"200 OK" + CHUNKED, b"3\r\none\r\n", b"3\r\ntwo\r\n0\r\n\r\n"]
+    assert hostile(pieces, 0.05).fetch("robots-walle", "robots-1") == b"onetwo"
+
+
+@pytest.mark.parametrize("size", [b"-1", b"fffffff"])
+def test_an_endless_answer_is_not_read_to_its_end(size, hostile):
+    sent = []
+
+    def pieces():
+        yield HEAD % b"200 OK" + CHUNKED + size + b"\r\n"
+        for _ in range(500):
+            sent.append(1)
+            yield b"x" * MOST_BYTES
+
+    with pytest.raises((Refused, CarrierDown)):
+        hostile(pieces(), 0).fetch("robots-walle", "robots-1")
+    assert len(sent) < 250
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        b"Content-Type: message/rfc822\r\r" * 1050,
+        (b"X: " + b"x" * 60_000 + b"\r\n") * 90,
+    ],
+)
+def test_a_hostile_head_counts_as_down(head, hostile):
+    carrier = hostile([HEAD % b"200 OK" + head + b"Content-Length: 0\r\n\r\n"], 0)
+    with pytest.raises(CarrierDown):
+        carrier.fetch("robots-walle", "robots-1")
+
+
+def test_an_answer_that_is_no_http_names_its_reason(hostile):
+    with pytest.raises(CarrierDown, match="BadStatusLine"):
+        hostile([b"nonsense\r\n\r\n"], 0).fetch("robots-walle", "robots-1")
+
+
+def test_an_answer_with_a_long_head_is_read(hostile):
+    head = HEAD % b"200 OK" + b"X: " + b"x" * 20_000 + b"\r\n"
+    carrier = hostile([head + b"Content-Length: 3\r\n\r\none"], 0)
+    assert carrier.fetch("robots-walle", "robots-1") == b"one"
+
+
+def test_a_server_that_drips_is_left_after_the_time_limit(hostile, monkeypatch):
+    monkeypatch.setattr(webdav, "SECONDS", 0.3)
+    pieces = [HEAD % b"200 OK" + b"Content-Length: 1000\r\n\r\n", *[b"x"] * 100]
+    begin = time.monotonic()
+    with pytest.raises(CarrierDown):
+        hostile(pieces, 0.05).fetch("robots-walle", "robots-1")
+    assert time.monotonic() - begin < 2
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"no listing at all",
+        b'<?xml version="1.0" encoding="nonsense"?><a/>',
+        b'<?xml version="1.0" encoding="utf-7"?><a/>',
+    ],
+)
+def test_a_listing_that_does_not_read_counts_as_down(body, hostile):
+    head = HEAD % b"207 Multi-Status" + b"Content-Length: %d\r\n\r\n" % len(body)
+    with pytest.raises(CarrierDown, match="does not read"):
+        hostile([head + body], 0).list("robots-walle", "robots-", "robots-~")
+
+
+def test_a_listing_over_the_limit_counts_as_down(hostile, monkeypatch):
+    monkeypatch.setattr(webdav, "MOST_LISTING", 100)
+    head = HEAD % b"207 Multi-Status" + b"Content-Length: 101\r\n\r\n"
+    with pytest.raises(CarrierDown, match="over 8 MiB"):
+        hostile([head + b"x" * 101], 0).list("robots-walle", "robots-", "robots-~")
+
+
+def test_a_listing_leads_to_no_place_outside_the_box(hostile):
+    hrefs = [
+        "/dav/robots-walle/",
+        "/x/../../etc/robots-1",
+        "/dav/robots-..%2F..%2Fetc",
+        "",
+    ]
+    entries = "".join(
+        f"<d:response><d:href>{one}</d:href></d:response>" for one in hrefs
+    )
+    body = f'<d:multistatus xmlns:d="DAV:">{entries}</d:multistatus>'.encode()
+    head = HEAD % b"207 Multi-Status" + b"Content-Length: %d\r\n\r\n" % len(body)
+    names = hostile([head + body], 0).list("robots-walle", "robots-", "robots-~")
+    assert names == ["robots-1"]
+
+
+def test_a_listing_is_not_blown_up_by_what_it_declares(hostile):
+    href = "<href>/dav/robots-walle/robots-&b;</href>"
+    body = f'<!DOCTYPE a [<!ENTITY b "1">]><a>{href}</a>'.encode()
+    head = HEAD % b"207 Multi-Status" + b"Content-Length: %d\r\n\r\n" % len(body)
+    assert hostile([head + body], 0).list("robots-walle", "robots-", "robots-~") == []
+
+
+@pytest.mark.parametrize("piece", [b"<href ", b"<a:href>", b"<" + b"a" * 60, b" " * 60])
+def test_a_long_hostile_listing_is_read_in_time(piece, hostile):
+    body = b"<href>" + piece * (webdav.MOST_LISTING // len(piece) - 1) + b"<"
+    head = HEAD % b"207 Multi-Status" + b"Content-Length: %d\r\n\r\n" % len(body)
+    begin = time.monotonic()
+    hostile([head + body], 0).list("robots-walle", "robots-", "robots-~")
+    assert time.monotonic() - begin < 5
+
+
+def test_an_https_address_is_spoken_to_with_tls():
+    first = []
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+
+        def answer():
+            peer, _ = listener.accept()
+            with peer:
+                first.append(peer.recv(1))
+
+        thread = threading.Thread(target=answer)
+        thread.start()
+        address = f"https://127.0.0.1:{listener.getsockname()[1]}/dav"
+        with pytest.raises(CarrierDown):
+            WebdavCarrier(address, USER, PASSWORD).fetch("robots-walle", "robots-1")
+        thread.join()
+    assert first == [b"\x16"]

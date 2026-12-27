@@ -1,0 +1,71 @@
+from dataclasses import replace
+
+import pytest
+from nacl.signing import SigningKey
+
+from dosentelefon.device import Device, set_up
+from dosentelefon.envelope import Message
+from dosentelefon.roles import Role, RoleList, sign_list
+from tests.memory_carrier import MemoryCarrier
+from tests.samples import DAY, NOW
+
+
+@pytest.fixture
+def operator():
+    return SigningKey.generate()
+
+
+@pytest.fixture
+def keys():
+    return {name: SigningKey.generate() for name in ("robots", "walle", "hermes")}
+
+
+@pytest.fixture
+def role_list(keys):
+    rights = {
+        "robots": ("walle", "hermes", "robots"),
+        "walle": ("robots",),
+        "hermes": ("robots", "walle"),
+    }
+    return RoleList(
+        7,
+        {
+            name: Role(
+                key.verify_key, ("first", "second"), rights[name], NOW + 90 * DAY
+            )
+            for name, key in keys.items()
+        },
+    )
+
+
+@pytest.fixture
+def message():
+    return Message(
+        1, "ab" * 16, "walle", "robots", "message", 1, NOW, NOW + DAY, "the soup is on"
+    )
+
+
+@pytest.fixture
+def devices(tmp_path, keys, role_list, operator):
+    signed = sign_list(role_list, operator)
+    for name in keys:
+        set_up(tmp_path / name, signed, operator.verify_key)
+    return {
+        name: Device(tmp_path / name, name, key, role_list, {})
+        for name, key in keys.items()
+    }
+
+
+@pytest.fixture
+def carriers():
+    return {"first": MemoryCarrier(), "second": MemoryCarrier()}
+
+
+@pytest.fixture
+def walle(devices, carriers):
+    return replace(devices["walle"], carriers=carriers)
+
+
+@pytest.fixture
+def robots(devices, carriers):
+    return replace(devices["robots"], carriers=carriers)
