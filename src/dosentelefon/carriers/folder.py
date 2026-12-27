@@ -1,6 +1,6 @@
 import os
 import stat
-from errno import ELOOP
+from errno import ELOOP, ENXIO
 from pathlib import Path
 
 from dosentelefon.carrier import last_names
@@ -43,7 +43,7 @@ class FolderCarrier:
         except (FileNotFoundError, IsADirectoryError):
             raise Refused("there is no such file") from None
         except OSError as error:
-            kind = Refused if error.errno == ELOOP else NotGiven
+            kind = Refused if error.errno in (ELOOP, ENXIO) else NotGiven
             raise kind(f"the file does not open: {type(error).__name__}") from None
         if len(data) > MOST_BYTES:
             raise Refused("the file is over 64 KiB")

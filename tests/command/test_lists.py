@@ -33,15 +33,35 @@ def test_a_waiting_message_to_a_role_that_has_ended_is_told_as_refused(home):
     assert home.run("anna", "deliver").code == 3
 
 
-def test_a_shown_list_can_be_signed_again(home):
-    signed = home.sign(anna={"ends": "2091-02-03T04:05:06+01:00"})
+def show_and_sign_again(home, signed):
     shown = call("list", "show", signed, "--owner", home.public["owner"])
-    assert "2091-02-03T03:05:06Z" in shown.out
     path = home.folder / "again.toml"
     path.write_text(shown.out)
     out = home.folder / "again.list"
-    call("list", "sign", path, "--key", home.folder / "owner.key", "--out", out)
+    key = home.folder / "owner.key"
+    done = call("list", "sign", path, "--key", key, "--out", out)
+    assert done.code == 0, done.err
     assert out.read_bytes() == signed.read_bytes()
+    return shown.out
+
+
+def test_a_shown_list_can_be_signed_again(home):
+    signed = home.sign(anna={"ends": "2091-02-03T04:05:06+01:00"})
+    assert "2091-02-03T03:05:06Z" in show_and_sign_again(home, signed)
+
+
+def test_a_shown_list_keeps_every_character_of_a_name(home):
+    names = r'["\U0001f4ec", "K\u00fcche", "a\"b\\c\n", "\u007f\u009b"]'
+    shown = show_and_sign_again(home, home.sign(anna={"carriers": names}))
+    assert shown.isascii()
+    assert "\x7f" not in shown
+
+
+def test_a_shown_list_without_roles_can_be_signed_again(home):
+    path, signed = home.folder / "empty.toml", home.folder / "empty.list"
+    path.write_text("number = 1\nroles = {}\n")
+    call("list", "sign", path, "--key", home.folder / "owner.key", "--out", signed)
+    show_and_sign_again(home, signed)
 
 
 def test_a_list_of_another_owner_is_refused(home):

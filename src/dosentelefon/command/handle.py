@@ -115,10 +115,10 @@ def why_over(settings: Settings, message: Message) -> str:
     """
     Returns: why nobody needs the message any more, or nothing
     """
-    now = seconds_now()
-    if message.expiry <= now:
-        return "has expired before its turn came"
     with open_device(settings) as device:
+        now = seconds_now()
+        if message.expiry <= now:
+            return "has expired before its turn came"
         own_role(device, now)
         check_right(device.role_list, message.sender, device.role, now)
         shown_facts(device, message.sender, message.id)

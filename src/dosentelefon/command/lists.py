@@ -11,7 +11,7 @@ from dosentelefon.command.opened import SECONDS, locked, owner_of
 from dosentelefon.command.outcome import Code, WrongUse
 from dosentelefon.command.private import PUBLIC_KEY, load_key, write_key, write_new
 from dosentelefon.command.settings import load_settings
-from dosentelefon.command.terminal import harmless, moment
+from dosentelefon.command.terminal import moment
 from dosentelefon.device import replace_list
 from dosentelefon.roles import Role, RoleList, key_name, open_list, sign_list
 
@@ -81,15 +81,27 @@ def sign(arguments: Namespace) -> Code:
     return Code.DONE
 
 
+def as_toml(names: tuple[str, ...]) -> str:
+    """
+    Returns: the names as a TOML array in plain ASCII without control characters
+    """
+    return "".join(
+        char if " " <= char <= "~" else f"\\U{ord(char):08x}"
+        for char in json.dumps(names, ensure_ascii=False)
+    )
+
+
 def show(arguments: Namespace) -> Code:
     owner = public_key(arguments.owner, "--owner")
     role_list = open_list(arguments.file.read_bytes(), owner)
     print(f"number = {role_list.number}")
+    if not role_list.roles:
+        print("roles = {}")
     for name, role in role_list.roles.items():
         print(f"\n[roles.{name}]")
         print(f'key = "{key_name(role.key)}"')
-        print(f"carriers = {harmless(json.dumps(role.carriers))}")
-        print(f"may_write_to = {harmless(json.dumps(role.may_write_to))}")
+        print(f"carriers = {as_toml(role.carriers)}")
+        print(f"may_write_to = {as_toml(role.may_write_to)}")
         print(f"ends = {moment(role.expiry)}")
     return Code.DONE
 

@@ -233,15 +233,17 @@ standard input, never as an argument. When it ends with 0, the message is confir
 the next message has its turn, and the failed one comes again with the next call. A call that goes on
 for long gives it again itself, after a minute at least. A program that takes over `--seconds` is
 stopped with all it started and counts as failed. The senders take turns. A message that was
-confirmed meanwhile, or whose sender lost the right, is not given.
+confirmed meanwhile, or whose sender lost the right, is not given. This is checked right before the
+program starts; a list you replace after that counts from the next message on.
 
 After a crash a message can come twice; its `id` tells you. Your program gets messages only; a gap
 is written to standard error.
 
-On Linux, systemd can do this every minute: first `deliver`, then `handle`. This needs `venv` and
-`dosentelefon` in your home folder and the settings of your role in a fixed place. Make the folder
-for them with `mkdir -p ~/.config/dosentelefon` and save them there as `settings.toml`. For Ben of
-the first message the file is:
+On Linux, systemd can call `deliver` and `handle` every minute. Each has its own timer, so an answer
+goes out while your program still works. This needs `venv` and `dosentelefon` in your home folder and
+the settings of your role in a fixed place. Make the folder for them with
+`mkdir -p ~/.config/dosentelefon` and save them there as `settings.toml`. For Ben of the first
+message the file is:
 
 ```toml
 role = "ben"
@@ -253,33 +255,38 @@ kind = "folder"
 path = "~/first/desk"
 ```
 
-Save a first program as `~/on-message`. It adds each message to a file:
+Save a first program as `~/on-message`. It adds each message to a file that only your user can open:
 
 ```sh
 #!/bin/sh
+umask 077
 cat >> "$HOME/messages.jsonl"
 ```
 
-Then start the timer:
+The file keeps every text in the clear until you delete it. Is it there already? Then close it for
+others with `chmod 600 ~/messages.jsonl`.
+
+Then start the timers:
 
 ```bash
 cd ~
 chmod 600 ~/.config/dosentelefon/settings.toml
 chmod u+x ~/on-message
 mkdir -p ~/.config/systemd/user
-cp dosentelefon/systemd/dosentelefon.* ~/.config/systemd/user/
+cp dosentelefon/systemd/dosentelefon-* ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now dosentelefon.timer
+systemctl --user enable --now dosentelefon-deliver.timer dosentelefon-handle.timer
 ```
 
 Send Ben a message as above. Within a minute it stands in `~/messages.jsonl`.
 
 - Your program has another name? Change it in the line `ExecStart` of
-  `~/.config/systemd/user/dosentelefon.service` and run `systemctl --user daemon-reload`.
-- `journalctl --user -u dosentelefon` shows what happened. systemd puts words of its own behind the
-  exit codes, such as `NOTIMPLEMENTED` behind 3. They mean nothing here.
-- `loginctl enable-linger` lets the timer run while you are logged out.
-- `systemctl --user disable --now dosentelefon.timer` stops it.
+  `~/.config/systemd/user/dosentelefon-handle.service` and run `systemctl --user daemon-reload`.
+- `journalctl --user -u 'dosentelefon-*'` shows what happened. systemd puts words of its own behind
+  the exit codes, such as `NOTIMPLEMENTED` behind 3. They mean nothing here.
+- `systemctl --user --failed` names `dosentelefon-deliver` while messages cannot be handed over.
+- `loginctl enable-linger` lets the timers run while you are logged out.
+- `systemctl --user disable --now dosentelefon-deliver.timer dosentelefon-handle.timer` stops them.
 
 ## How it works
 

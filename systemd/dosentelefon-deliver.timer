@@ -1,5 +1,5 @@
 [Unit]
-Description=Run dosentelefon every minute
+Description=Hand over waiting messages every minute
 
 [Timer]
 OnCalendar=minutely

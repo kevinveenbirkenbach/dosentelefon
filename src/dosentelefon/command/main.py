@@ -11,6 +11,7 @@ from dosentelefon.envelope import KINDS
 from dosentelefon.errors import Refused
 
 LIFE = re.compile(r"([1-9][0-9]{0,5})([smhd])")
+SECONDS = re.compile(r"0*([1-9][0-9]{0,4})")
 DAY = 24 * 3600
 UNITS = {"s": 1, "m": 60, "h": 3600, "d": DAY}
 
@@ -23,9 +24,10 @@ def life(text: str) -> int:
 
 
 def time_limit(text: str) -> int:
-    if not text.isascii() or not text.isdigit() or not 1 <= int(text[:9]) <= DAY:
+    found = SECONDS.fullmatch(text)
+    if not found or int(found[1]) > DAY:
         raise ArgumentTypeError(f"write a number from 1 to {DAY}")
-    return int(text[:9])
+    return int(found[1])
 
 
 class Commands:

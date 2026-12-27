@@ -4,8 +4,9 @@ import shutil
 import signal
 import subprocess
 import time
+from argparse import ArgumentTypeError
 from collections import defaultdict
-from dataclasses import replace
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ import pytest
 from dosentelefon import inbox
 from dosentelefon.command import handle as command_handle
 from dosentelefon.command.handle import Handler, Stop, name_of, next_round, run_program
+from dosentelefon.command.main import time_limit
 from dosentelefon.command.post import Found
 from dosentelefon.command.settings import load_settings
 from dosentelefon.envelope import Message
@@ -144,10 +146,20 @@ def test_a_message_that_expires_while_it_waits_is_not_handed_out(home, diary):
     assert texts_in(diary) == ["sleep"]
 
 
-def test_a_message_that_expired_before_its_turn_is_told(monkeypatch, capsys):
-    late = replace(message("anna", 1), expiry=int(time.time()))
+def test_a_message_that_expires_behind_another_call_is_told(home, monkeypatch, capsys):
+    @contextmanager
+    def open_late(settings):
+        with real(settings) as device:
+            clock[0] = late.expiry
+            yield device
+
+    late, real = message("anna", 1), command_handle.open_device
+    clock = [late.expiry - 1]
+    monkeypatch.setattr(command_handle, "open_device", open_late)
+    monkeypatch.setattr(command_handle, "seconds_now", lambda: clock[0])
     monkeypatch.setattr(command_handle, "look", lambda _: Found([late], {}, True))
-    assert Handler(None, "no-program", 1).run() == 0
+    settings = load_settings(home.folder / "ben.toml")
+    assert Handler(settings, "no-program", 1).run() == 0
     assert "has expired before its turn came" in capsys.readouterr().err
 
 
@@ -255,6 +267,12 @@ def test_a_gap_is_told_beside_the_messages(home):
 def test_a_time_limit_that_makes_no_sense_is_wrong_use(home, seconds):
     call = home.words("ben", "handle", f"--seconds={seconds}", PROGRAMS / "_diary.py")
     assert finish(start(*call)).code == 2
+
+
+def test_a_time_limit_counts_in_full_behind_leading_zeros():
+    assert time_limit("0000000010") == 10
+    with pytest.raises(ArgumentTypeError):
+        time_limit("0000864000")
 
 
 def message(sender, number):

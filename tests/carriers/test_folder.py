@@ -1,4 +1,5 @@
 import os
+import stat
 
 import pytest
 
@@ -6,12 +7,13 @@ from dosentelefon.carriers.folder import FolderCarrier
 from dosentelefon.errors import CarrierDown, Refused
 
 
-def test_a_pipe_or_a_folder_under_a_message_name_does_not_stop_the_reader(tmp_path):
+def test_what_is_no_plain_file_does_not_stop_the_reader(tmp_path):
     box = tmp_path / "robots-walle"
     box.mkdir()
     os.mkfifo(box / "robots-1")
     (box / "robots-2").mkdir()
-    for name in ("robots-1", "robots-2"):
+    os.mknod(box / "robots-3", stat.S_IFSOCK | 0o600)
+    for name in ("robots-1", "robots-2", "robots-3"):
         with pytest.raises(Refused) as caught:
             FolderCarrier(tmp_path).fetch("robots-walle", name)
         assert caught.type is Refused

@@ -1,0 +1,6 @@
+[Unit]
+Description=Hand over waiting messages with dosentelefon
+
+[Service]
+Type=oneshot
+ExecStart=%h/venv/bin/dosentelefon deliver --settings %h/.config/dosentelefon/settings.toml
