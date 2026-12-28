@@ -21,6 +21,7 @@ from dosentelefon.command.post import (
     seconds_now,
     shown_facts,
     take_as_done,
+    was_taken,
 )
 from dosentelefon.command.settings import Settings, load_settings
 from dosentelefon.command.terminal import say
@@ -28,6 +29,7 @@ from dosentelefon.device import own_role
 from dosentelefon.envelope import Message
 from dosentelefon.errors import Refused
 from dosentelefon.inbox import known_from
+from dosentelefon.parcel import KIND
 from dosentelefon.roles import check_right
 
 AGAIN = 60
@@ -127,6 +129,17 @@ def why_over(settings: Settings, message: Message) -> str:
     return "is confirmed already" if message.id in known["ids"] else ""
 
 
+def has_left(settings: Settings, message: Message) -> bool:
+    """
+    Returns: whether the message brought a parcel that still has to be taken
+    """
+    return (
+        message.kind == KIND
+        and not was_taken(settings, message.sender, message.id)
+        and not why_over(settings, message)
+    )
+
+
 class Handler:
     """
     Args:
@@ -153,6 +166,9 @@ class Handler:
             say(f"{self._program} {reason}, so {name} comes again")
             return False
         try:
+            if has_left(self._settings, message):
+                say(f"{self._program} did not take the parcel, so {name} comes again")
+                return False
             take_as_done(self._settings, message.sender, message.id)
         except (OSError, Refused) as error:
             say(f"{name} was taken but not confirmed, so it may come again: {error}")

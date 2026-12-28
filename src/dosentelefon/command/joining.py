@@ -23,7 +23,7 @@ from dosentelefon.envelope import ROLE_NAME
 from dosentelefon.errors import CarrierDown, NotGiven, Refused, Spoiled
 from dosentelefon.files import write_whole
 from dosentelefon.inbox import drop
-from dosentelefon.roles import Role, RoleList, key_name, open_list, sign_list
+from dosentelefon.roles import Role, RoleList, key_name, sign_list
 
 DAY = 24 * 3600
 PAUSE = 10
@@ -65,8 +65,7 @@ def invite(arguments: Namespace) -> Code:
         postbox.found()
         folder = device.folder / INVITED
         folder.mkdir(mode=0o700, exist_ok=True)
-        facts = {"word": word, "expiry": now + arguments.lives}
-        write_whole(folder / role, json.dumps(facts).encode())
+        keep_invitation(folder / role, word, now + arguments.lives)
         texts = (
             role,
             word,
@@ -81,16 +80,22 @@ def invite(arguments: Namespace) -> Code:
     return Code.DONE
 
 
+def keep_invitation(path: Path, word: str, expiry: int) -> None:
+    write_whole(path, json.dumps({"word": word, "expiry": expiry}).encode())
+
+
 def invited(device: Device, now: int) -> Iterator[tuple[str, str, int]]:
     """
-    Returns: the role, the word and the expiry of each open invitation; the others go
+    Returns:
+        the role, the word and the expiry of each invitation that counts, also
+        of a role on the list that did not get its list yet; the others go
     """
     folder = device.folder / INVITED
     for path in sorted(folder.iterdir()) if folder.is_dir() else []:
         if not ROLE_NAME.fullmatch(path.name):
             continue
         facts = json.loads(path.read_bytes())
-        if facts["expiry"] <= now or path.name in device.role_list.roles:
+        if facts["expiry"] <= now:
             path.unlink()
         else:
             yield path.name, facts["word"], facts["expiry"]
@@ -152,50 +157,103 @@ def answered(device: Device, carrier: Carrier, name: str, word: str) -> set[Veri
         return keys
 
 
-def take_in(
-    device: Device, carrier_name: str, name: str, guest: Role, owner_key: SigningKey
-) -> Device:
+def take_in(device: Device, name: str, guest: Role, owner_key: SigningKey) -> Device:
     """
-    Returns: the device with the next list, after the guest got a list of its own
+    Returns:
+        the device with the next list, which counts before the guest gets it;
+        the word of the invitation is used up
     """
-    host, carrier = device.role, device.carriers[carrier_name]
-    new = with_guest(without_old(device.role_list, seconds_now()), host, name, guest)
-    own = replace(new.roles[host], may_write_to=(name,))
-    small = RoleList(new.number, {name: guest, host: own})
-    signed = sign_list(new, owner_key)
-    open_list(signed, owner_key.verify_key)
-    joining.give_list(carrier, host, name, guest.key, sign_list(small, owner_key))
+    old = without_old(device.role_list, seconds_now())
+    signed = sign_list(with_guest(old, device.role, name, guest), owner_key)
     used = replace_list(device.folder, signed, owner_key.verify_key)
+    path = device.folder / INVITED / name
+    keep_invitation(path, secrets.token_hex(32), guest.expiry)
+    return replace(device, role_list=used)
+
+
+def take_in_all(
+    device: Device, carrier_name: str, owner_key: SigningKey
+) -> tuple[Device, set[Code]]:
+    """
+    Returns:
+        the device with each one on its list that answered alone, and why
+        others are not
+    """
+    carrier, troubles = device.carriers[carrier_name], set()
+    for name, word, expiry in list(invited(device, seconds_now())):
+        if name in device.role_list.roles:
+            continue
+        try:
+            keys = answered(device, carrier, name, word)
+            if len(keys) > 1:
+                (device.folder / INVITED / name).unlink()
+                say(f"several answered for {name}, so nobody joins; invite anew")
+            elif keys:
+                guest = Role(keys.pop(), (carrier_name,), (device.role,), expiry)
+                device = take_in(device, name, guest, owner_key)
+        except CarrierDown as reason:
+            tell_down(name, reason)
+            troubles.add(Code.CARRIER_DOWN)
+        except Refused as reason:
+            say(f"{name} cannot join: {reason}")
+            troubles.add(Code.REFUSED)
+    return device, troubles
+
+
+def hand_list(
+    device: Device, carrier: Carrier, name: str, owner_key: SigningKey
+) -> None:
+    host, roles = device.role, device.role_list.roles
+    own = replace(roles[host], may_write_to=(name,))
+    small = RoleList(device.role_list.number, {name: roles[name], host: own})
+    signed = sign_list(small, owner_key)
+    joining.give_list(carrier, host, name, roles[name].key, signed)
     (device.folder / INVITED / name).unlink()
     drop(carrier, box_of(host, name), joining.join_name(host, name))
-    return replace(device, role_list=used)
+
+
+def hand_lists(
+    device: Device, carrier: Carrier, owner_key: SigningKey
+) -> tuple[int, bool]:
+    """
+    Returns:
+        how many got the list they waited for, and whether the carrier did not
+        answer
+    """
+    joined, down = 0, False
+    for name, _, _ in list(invited(device, seconds_now())):
+        if name not in device.role_list.roles:
+            continue
+        try:
+            hand_list(device, carrier, name, owner_key)
+        except CarrierDown as reason:
+            tell_down(name, reason)
+            down = True
+            continue
+        print(f"{name} joined")
+        joined += 1
+    return joined, down
+
+
+def tell_down(name: str, reason: CarrierDown) -> None:
+    say(f"the carrier does not answer for {name}: {reason}")
 
 
 def admit(arguments: Namespace) -> Code:
     settings, owner_key = load_settings(arguments.settings), load_key(arguments.key)
     carrier_name, carrier = owned_postbox(settings)
-    joined, down = 0, False
     with open_device(settings) as device:
         if owner_key.verify_key != owner_of(device.folder):
             raise WrongUse(f"{arguments.key} is not the key of the owner of the list")
-        now = seconds_now()
-        own_role(device, now)
-        for name, word, expiry in list(invited(device, now)):
-            try:
-                keys = answered(device, carrier, name, word)
-                if len(keys) > 1:
-                    (device.folder / INVITED / name).unlink()
-                    say(f"several answered for {name}, so nobody joins; invite anew")
-                elif keys:
-                    guest = Role(keys.pop(), (carrier_name,), (device.role,), expiry)
-                    device = take_in(device, carrier_name, name, guest, owner_key)
-                    print(f"{name} joined")
-                    joined += 1
-            except CarrierDown as reason:
-                say(f"the carrier does not answer for {name}: {reason}")
-                down = True
-    if down or carrier.missed:
+        own_role(device, seconds_now())
+        device, troubles = take_in_all(device, carrier_name, owner_key)
+        rested = carrier.rested()
+        joined, down = hand_lists(device, rested, owner_key)
+    missed = carrier.missed or rested.missed
+    if down or missed or Code.CARRIER_DOWN in troubles:
         return Code.CARRIER_DOWN
+    if troubles:
+        return Code.REFUSED
     return Code.DONE if joined else Code.NOTHING_NEW
 
 
@@ -249,7 +307,7 @@ def wait_for_list(
     while True:
         try:
             return joining.take_list(
-                carrier, facts["host"], facts["role"], settings.key, owner
+                carrier.rested(), facts["host"], facts["role"], settings.key, owner
             )
         except (CarrierDown, Refused):
             if time.monotonic() >= end:

@@ -1,14 +1,18 @@
 import time
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
+from nacl.signing import SigningKey
 
-from dosentelefon.carriers.postbox import FLAT, MARKER, PostboxCarrier
+from dosentelefon.carriers.postbox import FLAT, MARKER, PostboxCarrier, mark_of
 from dosentelefon.carriers.webdav import Call, WebdavCarrier
 from dosentelefon.command.settings import WatchedCarrier
+from dosentelefon.device import name_start
 from dosentelefon.errors import CarrierDown, Refused, TooMany
-from dosentelefon.inbox import confirm, open_parcel, read
+from dosentelefon.inbox import confirm, open_parcel, read, read_again
 from dosentelefon.outbox import deliver, send, send_parcel
+from dosentelefon.roles import key_name
 from tests.carriers.webdav_server import PASSWORD, USER
 from tests.samples import DAY
 
@@ -73,7 +77,7 @@ def test_a_name_tells_time_recipient_sender_and_a_hash_only(pair, link_server, n
     found = [FLAT.fullmatch(name) for name in names_in(link_server)]
     assert all(found)
     assert {one.group(2, 3) for one in found} == {("walle", "robots")}
-    assert sorted(one.group(6) for one in found) == ["msg", "zip"]
+    assert sorted(one.group(7) for one in found) == ["msg", "zip"]
     assert all(abs(int(one.group(1)) - now) < 60 for one in found)
 
 
@@ -101,11 +105,72 @@ def test_a_message_that_was_uploaded_twice_counts_once(pair, link_server, now):
     assert names_in(link_server) == []
 
 
+def test_mail_for_a_new_key_is_left_alone_by_a_device_with_the_old_one(
+    pair, link_server, now
+):
+    old, guest = pair
+    new_key = SigningKey.generate()
+    roles = old.role_list.roles
+    entry = replace(roles["robots"], key=new_key.verify_key)
+    changed = replace(old.role_list, roles=roles | {"robots": entry})
+    new, guest = (
+        replace(old, key=new_key, role_list=changed),
+        replace(guest, role_list=changed),
+    )
+    sent = send_parcel(guest, "robots", ("the work", DATA), now, now + DAY)
+    deliver(guest, now)
+    assert read(old, now)[0] == []
+    assert len(names_in(link_server)) == 2
+    assert read(new, now)[0] == [sent]
+    assert open_parcel(new, sent, now) == DATA
+
+
+def test_a_copy_of_another_message_under_this_name_is_not_taken_for_it(
+    pair, link_server, now, monkeypatch
+):
+    copy_first = SimpleNamespace(sample=lambda files, _: sorted(files, key=str))
+    monkeypatch.setattr("secrets.SystemRandom", lambda: copy_first)
+    owner, guest = pair
+    sent = {
+        data: send_parcel(guest, "robots", ("the work", data), now, now + DAY)
+        for data in (b"one", b"two")
+    }
+    deliver(guest, now)
+    start = name_start(owner.role, owner.key.verify_key)
+    marks = {
+        data: mark_of(f"{start}{message.number:016d}-{message.id}")
+        for data, message in sent.items()
+    }
+    [other] = link_server.root.glob(f"*-{marks[b'two']}-*.msg")
+    name = other.name.replace(marks[b"two"], marks[b"one"])
+    other.with_name(f"{name[:-20]}{'0' * 16}.msg").write_bytes(other.read_bytes())
+    wanted = sent[b"one"]
+    assert read_again(owner, replace(wanted, text=""), now) == wanted
+
+
+def test_junk_that_cannot_be_removed_does_not_hide_the_work(
+    pair, link_server, now, monkeypatch
+):
+    def silent(*_):
+        raise CarrierDown("no answer")
+
+    owner, guest = pair
+    sent = send_parcel(guest, "robots", ("the work", DATA), now, now + DAY)
+    deliver(guest, now)
+    [path] = link_server.root.glob("*.zip")
+    for number in range(20):
+        junk = path.name.replace(path.name[:10], f"{number:010d}", 1)
+        path.with_name(junk).write_bytes(b"junk")
+    monkeypatch.setattr(owner.carriers["first"]._reads, "delete", silent)
+    assert open_parcel(owner, sent, now) == DATA
+
+
 def test_what_nobody_on_the_list_signed_is_removed_by_the_owner_only(
     pair, link_server, now
 ):
     owner, guest = pair
-    name = f"{now}-robots-walle-{'ab' * 8}-{'cd' * 8}.msg"
+    key = key_name(owner.key.verify_key)[:16]
+    name = f"{now}-robots-walle-{key}-{'ab' * 8}-{'cd' * 8}.msg"
     (link_server.root / name).write_bytes(b"junk")
     read(guest, now)
     assert names_in(link_server) == [name]
@@ -246,7 +311,7 @@ def test_a_folder_with_other_files_is_no_postbox_and_is_never_cleaned(
 def test_clean_removes_old_foreign_and_misnamed_files_only(ends, link_server, now):
     owner = ends[0]
     owner.found()
-    mark = f"{'ab' * 8}-{'cd' * 8}"
+    mark = f"{'ab' * 8}-{'cd' * 8}-{'ef' * 8}"
     kept = [
         f"{now - 13 * DAY}-robots-walle-{mark}.zip",
         f"{now}-walle-robots-{mark}.msg",

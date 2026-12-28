@@ -32,7 +32,7 @@ def webdav_place(tmp_path, server):
             user=USER,
             password_file="password",
         ),
-        stop=lambda: server.broken.update(("PUT", "PROPFIND", "DELETE")),
+        stop=lambda: server.broken.update(("PUT", "GET", "PROPFIND", "DELETE")),
         start=server.broken.clear,
         server=server,
     )

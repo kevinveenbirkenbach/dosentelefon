@@ -2,6 +2,7 @@ import re
 import secrets
 import time
 from collections.abc import Callable, Iterable
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from typing import Any
@@ -30,11 +31,13 @@ MARKER = "postbox-of-dosentelefon"
 KEPT = 14 * 24 * 3600
 FRESH = 5
 MOST_SILENT = 3
+NO_KEY = "0" * 16
+KEYED = re.compile(r"[a-z0-9_]+-([0-9a-f]{16})-")
 LISTED = re.compile(r"-([0-9]{10})-([0-9a-f]{16})-([0-9a-f]{16})")
 LISTED_LENGTH = 45
 FLAT = re.compile(
     r"([0-9]{10})-([a-z0-9_]{1,32})-([a-z0-9_]{1,32})"
-    r"-([0-9a-f]{16})-([0-9a-f]{16})\.(msg|zip|join|list)"
+    r"-([0-9a-f]{16})-([0-9a-f]{16})-([0-9a-f]{16})\.(msg|zip|join|list)"
 )
 
 
@@ -43,6 +46,8 @@ class Flat:
     """
     Args:
         time: seconds since 1970 of the upload, as the one who uploaded says
+        key: how the key of the recipient begins that the file is for, so that a
+            device with another key leaves it alone; zeros where a name has none
         mark: of the name the library uses, so that a second upload is told
         chance: random, so that nobody can take the name of a file before it comes
     """
@@ -50,13 +55,15 @@ class Flat:
     time: str
     recipient: str
     sender: str
+    key: str
     mark: str
     chance: str
     ending: str
 
     def __str__(self) -> str:
-        parts = (self.time, self.recipient, self.sender, self.mark, self.chance)
-        return f"{'-'.join(parts)}.{self.ending}"
+        people = f"{self.recipient}-{self.sender}"
+        rest = f"{self.key}-{self.mark}-{self.chance}"
+        return f"{self.time}-{people}-{rest}.{self.ending}"
 
 
 def flat_of(name: str) -> Flat | None:
@@ -68,17 +75,18 @@ def mark_of(name: str) -> str:
     return sha256(name.encode()).hexdigest()[:16]
 
 
-def split_name(box: str, name: str) -> tuple[str, str, str]:
+def split_name(box: str, name: str) -> tuple[str, str, str, str]:
     """
-    Returns: the recipient, the sender and the ending
+    Returns: the recipient, the sender, the start of the key and the ending
     """
     start = next(start for start in ENDINGS if name.startswith(start))
-    recipient = name.removeprefix(start).split("-", 1)[0]
+    rest = name.removeprefix(start)
+    recipient, found = rest.split("-", 1)[0], KEYED.match(rest)
     one, _, other = box.partition("-")
     if recipient not in (one, other):
         raise Refused("the name does not belong into this box")
     sender = other if recipient == one else one
-    return recipient, sender, ENDINGS[start]
+    return recipient, sender, found[1] if found else NO_KEY, ENDINGS[start]
 
 
 class PostboxCarrier:
@@ -119,32 +127,32 @@ class PostboxCarrier:
             name: one that list gave, which means one file, or one that put took, which
                 means all files of this name, for anybody can add more of them
         """
-        recipient, sender, ending = split_name(box, name)
+        recipient, sender, key, ending = split_name(box, name)
         listed = LISTED.fullmatch(name[-LISTED_LENGTH:])
         if listed and ending == MESSAGE:
-            wanted = Flat(listed[1], recipient, sender, *listed.group(2, 3), ending)
+            names = (listed[1], recipient, sender, key, *listed.group(2, 3))
+            wanted = Flat(*names, ending)
             return [one for one in self._all() if one == wanted]
-        wanted = Flat("", recipient, sender, mark_of(name), "", ending)
+        wanted = Flat("", recipient, sender, key, mark_of(name), "", ending)
         return [
             one for one in self._all() if replace(one, time="", chance="") == wanted
         ]
 
     def put(self, box: str, name: str, data: bytes) -> None:
-        recipient, sender, ending = split_name(box, name)
+        recipient, sender, key, ending = split_name(box, name)
         now = f"{int(time.time()):010d}"
         chance = secrets.token_hex(8)
-        flat = Flat(now, recipient, sender, mark_of(name), chance, ending)
+        flat = Flat(now, recipient, sender, key, mark_of(name), chance, ending)
         answer = self._adds.ask(Call("PUT", str(flat), data, {}), MOST_BYTES)
         demand((200, 201, 204), answer)
         self._until = 0.0
 
     def list(self, box: str, start: str, before: str) -> list[str]:
-        recipient, sender, ending = split_name(box, start)
-        wanted = (recipient, sender, ending)
+        wanted = split_name(box, start)
         names = (
             f"{start}{one.time}-{one.mark}-{one.chance}"
             for one in self._all()
-            if (one.recipient, one.sender, one.ending) == wanted
+            if (one.recipient, one.sender, one.key, one.ending) == wanted
         )
         return last_names(names, start, before)
 
@@ -167,7 +175,8 @@ class PostboxCarrier:
             except Refused as reason:
                 why = why if isinstance(why, NotGiven) else reason
                 if self.clears and isinstance(reason, Spoiled):
-                    self._drop(str(one))
+                    with suppress(CarrierDown):
+                        self._drop(str(one))
         raise why
 
     def remove(self, box: str, name: str) -> None:

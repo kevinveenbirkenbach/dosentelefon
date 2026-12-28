@@ -1,5 +1,9 @@
 import json
+from types import SimpleNamespace
 
+from dosentelefon.command import joining
+from dosentelefon.command.settings import WatchedCarrier
+from dosentelefon.errors import CarrierDown, Refused
 from tests.command._home import finish
 from tests.command._host import admit_when_asked
 
@@ -59,7 +63,7 @@ def test_a_guest_that_was_let_in_late_goes_on(host):
     assert "is there already" in again.err
 
 
-def test_an_invitation_of_a_role_that_is_on_the_list_is_used_up(host):
+def test_an_invitation_lets_nobody_else_in_once_its_role_is_on_the_list(host):
     path, _ = host.invite("one.json")
     [left] = (host.folder / "host" / "invited").iterdir()
     kept = left.read_bytes()
@@ -67,8 +71,87 @@ def test_an_invitation_of_a_role_that_is_on_the_list_is_used_up(host):
     assert host.admit().code == 0
     left.write_bytes(kept)
     assert finish(host.join(path, "finder", 1)).code == 3
-    assert host.admit().code == 4
+    assert host.admit().code == 0
     assert not left.exists()
+    assert finish(host.join(path, "finder", 1)).code == 3
+    assert finish(host.join(path, "guest", 1)).code == 0
+
+
+def test_a_guest_whose_list_could_not_be_handed_over_gets_it_later(host, link_server):
+    path, facts = host.invite("one.json")
+    assert finish(host.join(path, "guest", 1)).code == 3
+    link_server.broken.add("PUT")
+    done = host.admit()
+    assert (done.code, done.out) == (5, "")
+    link_server.broken.clear()
+    [left] = (host.folder / "host" / "invited").iterdir()
+    assert json.loads(left.read_bytes())["word"] != facts["word"]
+    assert finish(host.join(path, "finder", 1)).code == 3
+    done = host.admit()
+    assert (done.code, done.out) == (0, f"{facts['role']} joined\n")
+    assert not list(host.root.glob("*.join"))
+    assert finish(host.join(path, "finder", 1)).code == 3
+    assert finish(host.join(path, "guest", 1)).code == 0
+
+
+def test_a_guest_the_list_has_no_room_for_keeps_no_other_one_waiting(
+    host, monkeypatch, capsys
+):
+    names = ("one", "two")
+    paths = {name: host.invite(f"{name}.json") for name in names}
+    for name, (path, _) in paths.items():
+        assert finish(host.join(path, name, 1)).code == 3
+    full, sign = [], joining.sign_list
+
+    def has_room_for_one(role_list, key):
+        if len(role_list.roles) > 2:
+            full.append(role_list)
+            raise Refused("the list is over 64 KiB")
+        return sign(role_list, key)
+
+    monkeypatch.setattr(joining, "sign_list", has_room_for_one)
+    asked = SimpleNamespace(settings=host.settings, key=host.owner)
+    assert joining.admit(asked) == 3
+    told = capsys.readouterr()
+    assert (len(full), told.out.count(" joined")) == (1, 1)
+    assert "cannot join: the list is over 64 KiB" in told.err
+    assert len(list(host.root.glob("*.list"))) == 1
+
+
+def test_an_answer_that_stalls_keeps_no_list_from_another_guest(
+    host, link_server, monkeypatch, capsys
+):
+    first, _ = host.invite("one.json")
+    assert finish(host.join(first, "one", 1)).code == 3
+    link_server.broken.add("PUT")
+    assert host.admit().code == 5
+    second, _ = host.invite("two.json")
+    link_server.broken.clear()
+    assert finish(host.join(second, "two", 1)).code == 3
+    link_server.broken.add("GET")
+    monkeypatch.setattr("dosentelefon.command.settings.PATIENCE", 0)
+    asked = SimpleNamespace(settings=host.settings, key=host.owner)
+    assert joining.admit(asked) == 5
+    assert capsys.readouterr().out.count(" joined") == 1
+    link_server.broken.clear()
+    assert finish(host.join(first, "one", 1)).code == 0
+
+
+def test_a_postbox_that_stalled_once_is_asked_again(monkeypatch):
+    class Slow:
+        clears = False
+        turns = iter([CarrierDown("no answer"), None])
+
+        def search(self, *_):
+            if trouble := next(self.turns):
+                raise trouble
+            return b"the list"
+
+    monkeypatch.setattr("dosentelefon.command.settings.PATIENCE", 0)
+    monkeypatch.setattr(joining, "PAUSE", 0)
+    settings = SimpleNamespace(carriers={"cloud": WatchedCarrier(Slow())}, key=None)
+    facts = {"carrier": "cloud", "host": "host", "role": "guest"}
+    assert joining.wait_for_list(settings, facts, None, 9) == b"the list"
 
 
 def test_a_postbox_that_is_down_is_named(host, link_server):

@@ -75,6 +75,12 @@ class WatchedCarrier:
         self.unread = set()
         self.clears = carrier.clears
 
+    def rested(self) -> "WatchedCarrier":
+        """
+        Returns: the same carrier, which is asked again although it stalled
+        """
+        return WatchedCarrier(self._carrier)
+
     def _ask(self, call: Callable, *words: Any) -> Any:
         if self._stalled:
             raise CarrierDown("it took too long before")

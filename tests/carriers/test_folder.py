@@ -4,7 +4,7 @@ import stat
 import pytest
 
 from dosentelefon.carriers.folder import FolderCarrier
-from dosentelefon.errors import CarrierDown, Refused
+from dosentelefon.errors import CarrierDown, NotGiven, Refused
 
 
 def test_what_is_no_plain_file_does_not_stop_the_reader(tmp_path):
@@ -27,6 +27,16 @@ def test_a_link_under_a_message_name_leads_nowhere(tmp_path):
     with pytest.raises(Refused) as caught:
         FolderCarrier(tmp_path).fetch("robots-walle", "robots-1")
     assert caught.type is Refused
+
+
+def test_a_disk_that_is_not_there_is_told_from_a_file_that_is_gone(tmp_path):
+    carrier = FolderCarrier(tmp_path)
+    with pytest.raises(NotGiven):
+        carrier.fetch("robots-walle", "robots-1")
+    (tmp_path / "robots-walle").mkdir()
+    with pytest.raises(Refused) as gone:
+        carrier.fetch("robots-walle", "robots-1")
+    assert not isinstance(gone.value, NotGiven)
 
 
 def test_a_disk_that_is_not_there_counts_as_down(tmp_path):

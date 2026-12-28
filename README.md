@@ -231,7 +231,8 @@ when it has a message, even if another carrier is down.
 ## A program for each message
 
 `handle` gives each new message to a program of yours. The program gets the line of `read --json` on
-standard input, never as an argument. When it ends with 0, the message is confirmed. When it fails,
+standard input, never as an argument. When it ends with 0, the message is confirmed; one that brings
+a parcel only once the program took it, see [Parcels](#parcels). When it fails,
 the next message has its turn, and the failed one comes again with the next call. A call that goes on
 for long gives it again itself, after a minute at least. A program that takes over `--seconds` is
 stopped with all it started and counts as failed. The senders take turns. A message that was
@@ -267,6 +268,9 @@ cat >> "$HOME/messages.jsonl"
 
 The file keeps every text in the clear until you delete it. Is it there already? Then close it for
 others with `chmod 600 ~/messages.jsonl`.
+
+This program saves no parcel. A message that brings one stays and comes again until a program
+takes it, see [Parcels](#parcels).
 
 Then start the timers:
 
@@ -315,6 +319,9 @@ All times are seconds since 1970. A message lives seven days at most and has 64 
 | `dosentelefon.carriers.folder.FolderCarrier` | in a plain folder, such as a shared disk |
 | `dosentelefon.carriers.webdav.WebdavCarrier` | on a server that speaks WebDAV, such as Nextcloud |
 | `dosentelefon.carriers.postbox.PostboxCarrier` | in one Nextcloud folder that all roles share by two links |
+
+A WebDAV server has to end each answer in a way that shows it is whole: by its length or in chunks.
+An answer that ends only because the connection does counts as cut off.
 
 With the first two each pair of roles has one folder, named after both in the order of the alphabet: `anna-ben`. You
 create it and share it with these two only. The library never creates it, so that a disk that is not
@@ -371,7 +378,8 @@ When `join` ends before the host has answered, call it again with the same folde
   links, so make new ones after one was lost.
 - **A guest knows the host and nobody else.** Its list has these two roles only, and it can write to
   the host only.
-- **All guests see the names of all files**, with their time, sender and recipient. A role made by
+- **All guests see the names of all files**, with their time, sender and recipient and the first
+  digits of the public key they are for. A role made by
   `invite` has a random name, so this tells who is busy, not who it is.
 - **Guests can get in each other's way.** A guest can neither read, change, forge nor delete the mail
   of another one. But it can add junk, also under foreign names, until the postbox is full or so
@@ -387,8 +395,16 @@ echo "The finished work" | dosentelefon send host --settings FILE --kind parcel 
 ```
 
 The text that arrives begins with a line that names the hash and the size of the file. `take SENDER
-ID NEWFILE` opens the parcel, checks both and saves it; `confirm` then removes message and parcel. A
-program started by `handle` calls `take` itself. Treat the file as you treat any file of a stranger.
+ID NEWFILE` opens the parcel, checks both and saves it; it needs a message that `read` or `handle` has
+shown on this device. `confirm` then removes message and parcel. A program started by `handle` calls
+`take` itself, or `confirm` when it does not want the parcel. If it ends with 0 without doing either,
+the message is not confirmed and comes again. A call of `take` that was stopped can be made again
+with the same name. Treat the file as you treat any file of a stranger.
+
+A call that was killed while it wrote a new file can leave a file with 16 random digits and `.tmp`
+at the end of its name beside it. It can hold the parcel or a private key in the clear; delete it. On
+a disk without hard links, such as FAT, an empty file with the new name can stay too; delete that
+as well before the next call.
 
 ## What it does not protect against
 
@@ -403,7 +419,8 @@ program started by `handle` calls `take` itself. Treat the file as you treat any
 - **A lost device folder is a lost memory.** Without it an old message could count as new for up to
   seven days. Give the role a new key together with a new folder.
 - **After a new key a gap can show that is none.** Numbers go on, but the memory starts from nothing.
-  Mail for the old key can no longer be read; its files stay with the carrier until you delete them.
+  Mail for the old key can no longer be read; its files stay with the carrier until you delete them,
+  in a postbox until `clean` does.
 - **A wrong clock.** A device whose clock runs ahead refuses messages as expired and does not send
   its own waiting ones. Once they are a day over, it deletes both. One whose clock runs behind can take messages that have expired.
 - **A device that does not get the new list goes on with the old one.** The expiry of each role
@@ -411,7 +428,7 @@ program started by `handle` calls `take` itself. Treat the file as you treat any
 - **The folder of a device holds waiting messages in the clear.** Only your user can open it. One
   program at a time may use it. The command waits for its turn by itself.
 - **Private keys are yours to keep.** The library never writes them anywhere. Only `keys new` writes
-  one, into the file you name.
+  one, into the file you name, and `join`, into `role.key` in the new folder.
 
 ## Development
 

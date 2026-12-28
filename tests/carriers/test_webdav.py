@@ -1,11 +1,12 @@
 import socket
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from dosentelefon.carriers import webdav
-from dosentelefon.carriers.webdav import WebdavCarrier
+from dosentelefon.carriers.webdav import WebdavCarrier, read_most
 from dosentelefon.envelope import MOST_BYTES
 from dosentelefon.errors import CarrierDown, NotGiven, Refused
 from tests.carriers.webdav_server import PASSWORD, USER
@@ -87,6 +88,17 @@ def test_an_answer_that_was_cut_off_is_no_message(length, hostile):
     carrier = hostile([HEAD % b"200 OK" + length + b"\r\nhalf"], 0)
     with pytest.raises(NotGiven, match="cut off"):
         carrier.fetch("robots-walle", "robots-1")
+
+
+def test_an_answer_over_the_limit_is_not_asked_for_nothing():
+    asked = []
+
+    def readinto(piece):
+        asked.append(len(piece))
+        return len(piece)
+
+    assert len(read_most(SimpleNamespace(readinto=readinto), 10)) == 11
+    assert asked == [11]
 
 
 def test_an_answer_in_pieces_is_read_whole(hostile):

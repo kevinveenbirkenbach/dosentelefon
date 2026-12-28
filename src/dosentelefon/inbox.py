@@ -1,6 +1,8 @@
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from dataclasses import replace
 from time import monotonic
+from typing import Any
 
 from dosentelefon.carrier import Carrier
 from dosentelefon.device import (
@@ -13,7 +15,7 @@ from dosentelefon.device import (
     own_role,
 )
 from dosentelefon.envelope import KEPT_AFTER_EXPIRY, Message, check_time, unseal
-from dosentelefon.errors import CarrierDown, Refused, Spoiled
+from dosentelefon.errors import CarrierDown, NotGiven, Refused, Spoiled
 from dosentelefon.files import write_whole
 from dosentelefon.parcel import KIND, parcel_name, unseal_parcel
 from dosentelefon.roles import check_right, find_role, key_name
@@ -66,19 +68,27 @@ def find_gaps(known: dict) -> list[tuple[int, int]]:
     return gaps
 
 
-def drop(carrier: Carrier, box: str, name: str) -> None:
+def drop(carrier: Carrier, box: str, name: str) -> bool:
+    """
+    Returns: whether the carrier did it
+    """
     try:
         carrier.remove(box, name)
     except CarrierDown as reason:
         LOG.warning("%s stays in %s: %s", name, box, reason)
+        return False
+    return True
 
 
-def drop_all(device: Device, carrier: Carrier, message: Message) -> None:
+def drop_all(device: Device, carrier: Carrier, message: Message) -> bool:
+    """
+    Returns: whether both went; a message stays as long as its parcel does
+    """
     box = box_of(message.sender, message.recipient)
     name = file_name(message, device.key.verify_key)
-    if message.kind == KIND:
-        drop(carrier, box, parcel_name(name))
-    drop(carrier, box, name)
+    if message.kind == KIND and not drop(carrier, box, parcel_name(name)):
+        return False
+    return drop(carrier, box, name)
 
 
 def confirmed_from(seen: dict, sender: str) -> set[str]:
@@ -118,8 +128,8 @@ def read_box(
             try:
                 message = open_message(device, sender, carrier.fetch(box, name), now)
                 late = message.expiry + KEPT_AFTER_EXPIRY <= now
-                if late or message.id in confirmed:
-                    drop_all(device, carrier, message)
+                over = late or message.id in confirmed
+                if over and drop_all(device, carrier, message):
                     drop(carrier, box, name)
                 check_new(message, confirmed, clock, now)
             except Refused as reason:
@@ -166,24 +176,67 @@ def read(
     return messages, {sender: missing for sender, missing in gaps.items() if missing}
 
 
+def search_all(
+    device: Device, box: str, name: str, opens: Callable[[bytes], Any], now: int
+) -> Any:
+    """
+    Returns:
+        what opens gives for the first file with this name
+    Raises:
+        CarrierDown when a carrier that may hold the file did not give it
+    """
+    kind = Refused
+    for carrier_name, carrier in carriers_of(device, own_role(device, now)):
+        try:
+            return carrier.search(box, name, opens)
+        except (CarrierDown, Refused) as reason:
+            LOG.warning("no %s from the carrier %s: %s", name, carrier_name, reason)
+            if isinstance(reason, (CarrierDown, NotGiven)):
+                kind = CarrierDown
+    raise kind(f"no carrier gave the file {name}")
+
+
+def open_same(device: Device, wanted: Message, sealed: bytes, now: int) -> Message:
+    """
+    Raises: Spoiled for another message under this name, for anybody can copy one
+    """
+    message = open_message(device, wanted.sender, sealed, now)
+    if replace(message, text="") != replace(wanted, text=""):
+        raise Spoiled("this is another message")
+    return message
+
+
+def read_again(device: Device, message: Message, now: int) -> Message:
+    """
+    Args:
+        message: one that read returned, whose text may be gone
+    Returns:
+        the same one with its text
+    """
+    box = box_of(message.sender, message.recipient)
+    found = search_all(
+        device,
+        box,
+        file_name(message, device.key.verify_key),
+        lambda sealed: open_same(device, message, sealed, now),
+        now,
+    )
+    check_time(found, now)
+    return found
+
+
 def open_parcel(device: Device, message: Message, now: int) -> bytes:
     """
     Args:
         message: one of the kind parcel that read returned
     """
-    me = own_role(device, now)
-    box = box_of(message.sender, message.recipient)
-    name = parcel_name(file_name(message, me.key))
-    for carrier_name, carrier in carriers_of(device, me):
-        try:
-            return carrier.search(
-                box,
-                name,
-                lambda sealed: unseal_parcel(sealed, message.text, device.key),
-            )
-        except (CarrierDown, Refused) as reason:
-            LOG.warning("no parcel from the carrier %s: %s", carrier_name, reason)
-    raise Refused(f"no carrier gave the parcel of message {message.id}")
+    return search_all(
+        device,
+        box_of(message.sender, message.recipient),
+        parcel_name(file_name(message, device.key.verify_key)),
+        lambda sealed: unseal_parcel(sealed, message.text, device.key),
+        now,
+    )
 
 
 def confirm(device: Device, message: Message, now: int) -> None:

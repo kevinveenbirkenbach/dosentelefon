@@ -56,7 +56,10 @@ def read_most(answer: HTTPResponse, most: int) -> bytes:
     Returns: what the answer holds, one byte more than most at most
     """
     data, piece = bytearray(), memoryview(bytearray(PIECE))
-    while size := answer.readinto(piece[: most + 1 - len(data)]):
+    while len(data) <= most:
+        size = answer.readinto(piece[: most + 1 - len(data)])
+        if not size:
+            break
         data += piece[:size]
     return bytes(data)
 

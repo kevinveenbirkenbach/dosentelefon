@@ -49,8 +49,26 @@ def test_a_parcel_that_was_changed_on_the_way_is_refused(
         "swapped": files[place][:-1] + bytes([files[place][-1] ^ 1]),
         "another": parcel.seal_parcel(b"x" * len(DATA), robots.key.verify_key),
     }[change]
-    with pytest.raises(Refused, match="no carrier gave the parcel"):
+    with pytest.raises(Refused, match="no carrier gave the file parcel--"):
         open_parcel(robots, sent, NOW)
+
+
+def test_a_message_stays_until_its_parcel_is_gone(walle, robots, carriers, monkeypatch):
+    files, remove = carriers["first"].files, carriers["first"].remove
+
+    def fail_for_parcels(box, name):
+        if name.startswith(parcel.START):
+            raise CarrierDown("the disk is slow")
+        remove(box, name)
+
+    sent = write_parcel(walle, DATA)
+    with monkeypatch.context() as slow:
+        slow.setattr(carriers["first"], "remove", fail_for_parcels)
+        confirm(robots, sent, NOW)
+        assert read(robots, NOW)[0] == []
+        assert len(files) == 2
+    assert read(robots, NOW)[0] == []
+    assert files == {}
 
 
 def test_a_message_never_arrives_before_its_parcel(walle, robots, carriers):

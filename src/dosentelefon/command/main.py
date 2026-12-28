@@ -191,7 +191,8 @@ def add_postbox_commands(commands: Commands) -> None:
 def add_handle_command(commands: Commands) -> None:
     parser = commands.add_for_device(
         "handle",
-        "give each new message to a program and confirm it when that ends with 0",
+        "give each new message to a program and confirm it when that ends with 0; "
+        "one with a parcel only once the program took it",
         handle.handle,
     )
     parser.add_argument(

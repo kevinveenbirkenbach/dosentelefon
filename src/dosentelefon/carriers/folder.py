@@ -61,7 +61,9 @@ class FolderCarrier:
                     raise Refused("this is no plain file")
                 return file.read(most + 1)
         except (FileNotFoundError, IsADirectoryError):
-            raise Refused("there is no such file") from None
+            if (self.folder / box).is_dir():
+                raise Refused("there is no such file") from None
+            raise NotGiven("the folder is not there") from None
         except OSError as error:
             kind = Refused if error.errno in (ELOOP, ENXIO) else NotGiven
             raise kind(f"the file does not open: {type(error).__name__}") from None

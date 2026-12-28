@@ -59,7 +59,11 @@ class Handler(BaseHTTPRequestHandler):
     def on_propfind(self, path):
         found = ElementTree.Element("{DAV:}multistatus")
         for one in [path, *path.iterdir()]:
-            name = str(one.relative_to(self.server.root)).removeprefix(".")
+            name = (
+                ""
+                if one == self.server.root
+                else str(one.relative_to(self.server.root))
+            )
             place = f"/dav/{name}" + "/" * (one.is_dir() and name != "")
             response = ElementTree.SubElement(found, "{DAV:}response")
             ElementTree.SubElement(response, "{DAV:}href").text = quote(place)
