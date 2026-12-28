@@ -4,22 +4,24 @@ import shutil
 import signal
 import subprocess
 import time
-from argparse import ArgumentTypeError
+from argparse import ArgumentTypeError, Namespace
 from collections import defaultdict
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from dosentelefon import inbox
 from dosentelefon.command import handle as command_handle
+from dosentelefon.command import post
 from dosentelefon.command.handle import Handler, Stop, name_of, next_round, run_program
 from dosentelefon.command.main import time_limit
 from dosentelefon.command.post import Found
 from dosentelefon.command.settings import load_settings
 from dosentelefon.envelope import Message
-from dosentelefon.errors import Refused
-from tests.command._home import finish, start, words_of
+from dosentelefon.errors import CarrierDown, Refused
+from tests.command._home import SCRIPT, finish, start, words_of
 
 PROGRAMS = Path(__file__).with_name("programs")
 UNITS = Path(__file__).parents[2] / "systemd"
@@ -70,6 +72,85 @@ def test_a_message_that_failed_comes_again_and_blocks_no_other(any_home, diary):
     assert handle(any_home).code == 5
 
 
+def test_a_program_takes_the_parcel_of_its_message(home, diary, tmp_path, monkeypatch):
+    work, saved = tmp_path / "work.zip", tmp_path / "saved"
+    work.write_bytes(b"the work" * 1000)
+    saved.mkdir()
+    monkeypatch.setenv("TAKE", f"{SCRIPT}\n{home.folder / 'ben.toml'}\n{saved}")
+    words = ("--kind", "parcel", "--lives", "1d", "--parcel", work)
+    assert home.run("anna", "send", "ben", *words, text="done").code == 0
+    assert home.run("anna", "deliver").code == 0
+    for _ in range(2):
+        left = handle_with(home, 60, "_diary.py")
+        assert left.code == 3
+        assert "did not take the parcel" in left.err
+    done = handle_with(home, 60, "_take.py")
+    assert done.code == 0, done.err
+    assert [path.read_bytes() for path in saved.iterdir()] == [work.read_bytes()]
+    assert handle_with(home, 60, "_take.py").code == 4
+
+
+def test_a_parcel_that_expires_in_the_hand_is_not_called_done(
+    home, tmp_path, monkeypatch, capsys
+):
+    work = tmp_path / "work.zip"
+    work.write_bytes(b"the work")
+    words = ("--kind", "parcel", "--lives", "1d", "--parcel", work)
+    home.run("anna", "send", "ben", *words, text="done")
+    home.run("anna", "deliver")
+    settings = load_settings(home.folder / "ben.toml")
+    [message] = post.look(settings).messages
+    monkeypatch.setattr(command_handle, "run_program", lambda *_: "")
+    monkeypatch.setattr(command_handle, "seconds_now", lambda: message.expiry)
+    assert Handler(settings, "true", 60)._hand_over(message)
+    told = capsys.readouterr().err
+    assert "its parcel was not taken" in told
+    assert "is done" not in told
+
+
+def stopped(*_):
+    raise KeyboardInterrupt
+
+
+def test_an_old_parcel_is_taken_and_a_carrier_that_is_down_is_named(
+    any_home, tmp_path, monkeypatch
+):
+    work, saved = tmp_path / "work.zip", tmp_path / "saved"
+    work.write_bytes(b"the work")
+    words = ("--kind", "parcel", "--lives", "1d", "--parcel", work)
+    id = any_home.run("anna", "send", "ben", *words, text="done").out.strip()
+    any_home.run("anna", "deliver")
+    assert [one["id"] for one in any_home.read("ben")] == [id]
+    send_all(any_home, "a newer one")
+    monkeypatch.setattr(inbox, "MOST_TEXT", 0)
+    settings = any_home.folder / "ben.toml"
+    asked = Namespace(settings=settings, sender="anna", id=id, file=saved)
+    any_home.stop()
+    with pytest.raises(CarrierDown):
+        post.take(asked)
+    any_home.start()
+    monkeypatch.setattr(post, "note_taken", stopped)
+    with pytest.raises(KeyboardInterrupt):
+        post.take(asked)
+    monkeypatch.undo()
+    assert saved.read_bytes() == b"the work"
+    with monkeypatch.context() as full:
+        full.setattr(post, "write_new", stopped)
+        assert post.take(asked) == 0
+    saved.write_bytes(b"own work")
+    with pytest.raises(FileExistsError):
+        post.take(asked)
+    assert saved.read_bytes() == b"own work"
+    assert any_home.run("ben", "confirm", "anna", id).code == 0
+
+
+def test_a_parcel_without_an_end_is_refused(home):
+    words = ("--kind", "parcel", "--lives", "1d", "--parcel", "/dev/zero")
+    done = home.run("anna", "send", "ben", *words, text="done")
+    assert done.code != 0
+    assert "64 MiB" in done.err
+
+
 def test_the_program_gets_a_text_only_on_standard_input(home, diary, tmp_path):
     text = f"$(touch {tmp_path}/ran); `touch {tmp_path}/ran`\n--help"
     send_all(home, text)
@@ -99,6 +180,33 @@ def test_a_message_that_another_call_confirms_meanwhile_is_not_given(home, diary
     assert home.run("ben", "confirm", "anna", second).code == 0
     assert finish(process).code == 0
     assert texts_in(diary) == ["sleep"]
+
+
+def test_an_id_used_again_takes_no_other_message_away(home):
+    send_all(home, "one")
+    settings = load_settings(home.folder / "ben.toml")
+    [message] = post.look(settings).messages
+    other = replace(message, number=message.number + 1, kind="parcel")
+    with pytest.raises(Refused, match="again"):
+        post.take_as_done(settings, other)
+    with pytest.raises(Refused, match="again"):
+        post.was_taken(settings, other)
+    post.take_as_done(settings, message)
+    assert home.read("ben") == []
+
+
+def test_a_parcel_counts_as_taken_for_its_own_message_only(home):
+    send_all(home, "one")
+    settings = load_settings(home.folder / "ben.toml")
+    [message] = post.look(settings).messages
+    other, now = replace(message, number=message.number + 1), post.seconds_now()
+    with post.open_device(settings) as device:
+        post.note_taken(device, message.sender, message.id)
+        post.remember(device, [message], now)
+    assert post.was_taken(settings, message)
+    with post.open_device(settings) as device:
+        post.remember(device, [other], now)
+    assert not post.was_taken(settings, other)
 
 
 def test_a_message_whose_sender_loses_the_right_meanwhile_is_not_given(home, diary):

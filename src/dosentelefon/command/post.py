@@ -4,20 +4,24 @@ import shutil
 import sys
 import time
 from argparse import Namespace
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from dosentelefon import inbox, outbox
 from dosentelefon.carrier import FILE_NAME
 from dosentelefon.command.opened import check_carriers, open_device
 from dosentelefon.command.outcome import Code, WrongUse
+from dosentelefon.command.private import write_new
 from dosentelefon.command.settings import Settings, load_settings
 from dosentelefon.command.terminal import drop_output, harmless, in_width, moment, say
 from dosentelefon.device import Device
 from dosentelefon.envelope import KEPT_AFTER_EXPIRY, MOST_BYTES, Message
 from dosentelefon.errors import Refused
 from dosentelefon.files import write_whole
+from dosentelefon.parcel import KIND, MOST_PARCEL
 from dosentelefon.roles import key_name
+
+TAKEN = "taken"
 
 
 @dataclass(frozen=True)
@@ -42,6 +46,14 @@ def waiting_in(folder: Path) -> list[Path]:
     return sorted(path for path in paths if FILE_NAME.fullmatch(path.name))
 
 
+def read_parcel(path: Path) -> bytes:
+    """
+    Returns: what the file holds, one byte more than a parcel may have at most
+    """
+    with path.open("rb") as file:
+        return file.read(MOST_PARCEL + 1)
+
+
 def send(arguments: Namespace) -> Code:
     settings = load_settings(arguments.settings)
     if sys.stdin is None:
@@ -53,10 +65,16 @@ def send(arguments: Namespace) -> Code:
         text = data.decode()
     except UnicodeDecodeError:
         raise WrongUse("the text is not in UTF-8; convert it first") from None
+    parcel = None if arguments.parcel is None else read_parcel(arguments.parcel)
+    if (parcel is None) == (arguments.kind == KIND):
+        raise WrongUse(f"--kind {KIND} and --parcel FILE belong together")
     with open_device(settings) as device:
         now = seconds_now()
-        message = outbox.send(
-            device, arguments.role, arguments.kind, text, now, now + arguments.lives
+        end = now + arguments.lives
+        message = (
+            outbox.send(device, arguments.role, arguments.kind, text, now, end)
+            if parcel is None
+            else outbox.send_parcel(device, arguments.role, (text, parcel), now, end)
         )
     try:
         print(message.id, flush=True)
@@ -97,7 +115,9 @@ def remember(device: Device, messages: list[Message], now: int) -> None:
     for message in messages:
         facts = asdict(message)
         del facts["text"]
-        shown[mark_of(device, message.sender, message.id)] = facts
+        mark = mark_of(device, message.sender, message.id)
+        if shown.get(mark) != facts | {TAKEN: True}:
+            shown[mark] = facts
     kept = {
         mark: facts
         for mark, facts in shown.items()
@@ -183,12 +203,66 @@ def shown_facts(device: Device, sender: str, id: str) -> dict:
     return facts
 
 
-def take_as_done(settings: Settings, sender: str, id: str) -> None:
+def without_text(facts: dict) -> Message:
+    known = {name: fact for name, fact in facts.items() if name != TAKEN}
+    return Message(**known, text="")
+
+
+def facts_of(device: Device, message: Message) -> dict:
+    """
+    Raises: Refused when another message was shown under this id since
+    """
+    facts = shown_facts(device, message.sender, message.id)
+    if without_text(facts) != replace(message, text=""):
+        raise Refused(f"{message.sender} used the id {message.id} again")
+    return facts
+
+
+def take_as_done(settings: Settings, message: Message) -> None:
     with open_device(settings) as device:
-        facts = shown_facts(device, sender, id)
-        inbox.confirm(device, Message(**facts, text=""), seconds_now())
+        facts_of(device, message)
+        inbox.confirm(device, message, seconds_now())
+
+
+def was_taken(settings: Settings, message: Message) -> bool:
+    """
+    Returns: whether the parcel of the message was saved here
+    """
+    with open_device(settings) as device:
+        return TAKEN in facts_of(device, message)
+
+
+def note_taken(device: Device, sender: str, id: str) -> None:
+    path = device.folder / "shown"
+    shown = json.loads(path.read_bytes())
+    shown[mark_of(device, sender, id)][TAKEN] = True
+    write_whole(path, json.dumps(shown).encode())
+
+
+def save(path: Path, data: bytes) -> None:
+    """
+    Raises: FileExistsError for a file that holds anything but this data
+    """
+    same_size = path.is_file() and path.stat().st_size == len(data)
+    if not same_size or path.read_bytes() != data:
+        write_new(path, data)
+
+
+def take(arguments: Namespace) -> Code:
+    sender, id = arguments.sender, arguments.id
+    with open_device(load_settings(arguments.settings)) as device:
+        now = seconds_now()
+        known = without_text(shown_facts(device, sender, id))
+        if known.kind != KIND:
+            raise Refused(f"message {id} of {sender} brought no parcel")
+        message = inbox.read_again(device, known, now)
+        save(arguments.file, inbox.open_parcel(device, message, now))
+        note_taken(device, sender, id)
+    return Code.DONE
 
 
 def confirm(arguments: Namespace) -> Code:
-    take_as_done(load_settings(arguments.settings), arguments.sender, arguments.id)
+    with open_device(load_settings(arguments.settings)) as device:
+        facts = shown_facts(device, arguments.sender, arguments.id)
+        inbox.confirm(device, without_text(facts), seconds_now())
     return Code.DONE

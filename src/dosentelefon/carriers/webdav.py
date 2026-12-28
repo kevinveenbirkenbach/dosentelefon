@@ -1,5 +1,8 @@
 import re
 from base64 import b64encode
+from collections.abc import Callable
+from dataclasses import dataclass
+from html import unescape
 from http.client import (
     HTTPConnection,
     HTTPException,
@@ -11,20 +14,66 @@ from socket import SHUT_RDWR
 from threading import Timer
 from time import monotonic
 from types import SimpleNamespace
+from typing import Any
 from urllib.parse import unquote, urlsplit
 from xml.etree import ElementTree
 
 from dosentelefon.carrier import last_names
 from dosentelefon.envelope import MOST_BYTES
-from dosentelefon.errors import CarrierDown, NotGiven, Refused
+from dosentelefon.errors import CarrierDown, NotGiven, Refused, Spoiled
+from dosentelefon.parcel import MOST_SEALED
 
 SECONDS = 30
+PARCEL_SECONDS = 900
 MOST_LISTING = 8 * 1024 * 1024
+MOST_OWNER_LISTING = 128 * 1024 * 1024
 MOST_HEAD = 32 * 1024
+PIECE = 1024 * 1024
 NO_FILE = (404, 405, 501)
+GONE = (200, 204, 404)
+WHOLE = {"GET": (200,), "PROPFIND": (207,)}
+OWN = {"X-Requested-With": "XMLHttpRequest"}
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
 WANTED = re.compile(rb"(?:content-length|transfer-encoding):", re.IGNORECASE)
 HREF = re.compile(rb"<(?:[\w.-]+:)?href(?:\s[^<>]*)?>([^<]*)<")
+
+
+@dataclass(frozen=True)
+class Call:
+    """
+    Args:
+        place: below the address of the carrier
+    """
+
+    method: str
+    place: str
+    body: bytes
+    headers: dict[str, str]
+
+
+def read_most(answer: HTTPResponse, most: int) -> bytes:
+    """
+    Returns: what the answer holds, one byte more than most at most
+    """
+    data, piece = bytearray(), memoryview(bytearray(PIECE))
+    while len(data) <= most:
+        size = answer.readinto(piece[: most + 1 - len(data)])
+        if not size:
+            break
+        data += piece[:size]
+    return bytes(data)
+
+
+def check_whole(answer: HTTPResponse, call: Call) -> None:
+    """
+    Raises: NotGiven for one file or listing, CarrierDown for any other answer
+    """
+    is_open = answer.length is None and not answer.chunked
+    is_wanted = answer.status in WHOLE.get(call.method, ())
+    if is_wanted and (answer.length or is_open):
+        raise NotGiven("the answer may be cut off")
+    if answer.length:
+        raise CarrierDown("the answer was cut off")
 
 
 def demand(good: tuple[int, ...], answer: tuple[int, bytes]) -> bytes:
@@ -61,6 +110,8 @@ class ShortHead(HTTPResponse):
 
 
 class WebdavCarrier:
+    clears = False
+
     def __init__(self, address: str, user: str, password: str) -> None:
         """
         Args:
@@ -82,26 +133,27 @@ class WebdavCarrier:
         self._parts = parts
         self._login = "Basic " + b64encode(f"{user}:{password}".encode()).decode()
 
-    def _ask(
-        self, method: str, place: str, body: bytes, headers: dict[str, str]
-    ) -> tuple[int, bytes]:
-        most = MOST_LISTING if method == "PROPFIND" else MOST_BYTES
+    def ask(self, call: Call, most: int) -> tuple[int, bytes]:
+        """
+        Args:
+            most: how long the answer may be; one byte more is handed back at most
+        """
         kind = HTTPSConnection if self._parts.scheme == "https" else HTTPConnection
-        path = f"{self._parts.path.rstrip('/')}/{place}"
-        buffer = bytearray(most + 1)
         connection = kind(self._parts.netloc, timeout=SECONDS)
         connection.response_class = ShortHead
+        large = most != MOST_LISTING and max(len(call.body), most) > MOST_BYTES
         try:
             connection.connect()
-            limit = Timer(SECONDS, connection.sock.shutdown, [SHUT_RDWR])
-            end = monotonic() + SECONDS
+            limit = Timer(
+                PARCEL_SECONDS if large else SECONDS,
+                connection.sock.shutdown,
+                [SHUT_RDWR],
+            )
+            end = monotonic() + limit.interval
             limit.start()
             try:
-                connection.request(
-                    method, path, body, {"Authorization": self._login, **headers}
-                )
-                answer = connection.getresponse()
-                size = answer.readinto(buffer)
+                answer = self._answer(connection, call)
+                data = read_most(answer, most)
             finally:
                 limit.cancel()
         except (HTTPException, OSError, ValueError) as error:
@@ -110,41 +162,76 @@ class WebdavCarrier:
             connection.close()
         if monotonic() >= end:
             raise CarrierDown("it is too slow")
-        if size <= most and answer.length:
-            raise CarrierDown("the answer was cut off")
-        return answer.status, bytes(buffer[:size])
+        if len(data) <= most:
+            check_whole(answer, call)
+        return answer.status, data
+
+    def _answer(self, connection: HTTPConnection, call: Call) -> HTTPResponse:
+        path = f"{self._parts.path.rstrip('/')}/{call.place}"
+        headers = {**OWN, "Authorization": self._login, **call.headers}
+        connection.request(call.method, path, call.body, headers)
+        return connection.getresponse()
 
     def put(self, box: str, name: str, data: bytes) -> None:
         target = f"{self._parts.geturl().rstrip('/')}/{box}/{name}"
         unfinished = f"{box}/{name}.tmp"
-        demand((200, 201, 204), self._ask("PUT", unfinished, data, {}))
+        demand((200, 201, 204), self.ask(Call("PUT", unfinished, data, {}), MOST_BYTES))
         headers = {"Destination": target, "Overwrite": "T"}
-        demand((201, 204), self._ask("MOVE", unfinished, b"", headers))
+        demand((201, 204), self.ask(Call("MOVE", unfinished, b"", headers), MOST_BYTES))
 
-    def list(self, box: str, start: str, before: str) -> list[str]:
+    def places(self, folder: str, most: int) -> list[str]:
+        """
+        Args:
+            folder: below the address, with a slash at its end, or nothing
+            most: how long the listing may be
+        Returns:
+            the path of the folder and of all in it, folders with a slash at the end
+        """
         question = ElementTree.Element("{DAV:}propfind")
         ElementTree.SubElement(
             ElementTree.SubElement(question, "{DAV:}prop"), "{DAV:}resourcetype"
         )
         headers = {"Depth": "1", "Content-Type": "application/xml"}
         body = ElementTree.tostring(question)
-        data = demand((207,), self._ask("PROPFIND", f"{box}/", body, headers))
-        if len(data) > MOST_LISTING:
-            raise CarrierDown("the listing is over 8 MiB")
+        try:
+            answer = self.ask(Call("PROPFIND", folder, body, headers), most)
+        except NotGiven as reason:
+            raise CarrierDown(str(reason)) from None
+        data = demand((207,), answer)
+        if len(data) > most:
+            raise CarrierDown(f"the listing is over {most >> 20} MiB")
         hrefs = HREF.findall(data)
         if not hrefs:
             raise CarrierDown("the listing does not read")
-        names = (unquote(href).strip().rsplit("/", 1)[-1] for href in hrefs)
+        texts = (href.strip().decode(errors="replace") for href in hrefs)
+        try:
+            return [unquote(unescape(text)) for text in texts]
+        except ValueError:
+            raise CarrierDown("the listing does not read") from None
+
+    def list(self, box: str, start: str, before: str) -> list[str]:
+        places = self.places(f"{box}/", MOST_LISTING)
+        names = (place.rsplit("/", 1)[-1] for place in places)
         return last_names(names, start, before)
 
     def fetch(self, box: str, name: str) -> bytes:
-        status, data = self._ask("GET", f"{box}/{name}", b"", {})
+        return self.take(f"{box}/{name}", MOST_BYTES)
+
+    def search(self, box: str, name: str, opens: Callable[[bytes], Any]) -> Any:
+        return opens(self.take(f"{box}/{name}", MOST_SEALED))
+
+    def take(self, place: str, most: int) -> bytes:
+        status, data = self.ask(Call("GET", place, b"", {}), most)
         if status != 200:
             kind = Refused if status in NO_FILE else NotGiven
             raise kind(f"the server answered {status}")
-        if len(data) > MOST_BYTES:
-            raise Refused("the file is over 64 KiB")
+        if len(data) > most:
+            size = "64 KiB" if most == MOST_BYTES else "64 MiB"
+            raise Spoiled(f"the file is over {size}")
         return data
 
     def remove(self, box: str, name: str) -> None:
-        demand((200, 204, 404), self._ask("DELETE", f"{box}/{name}", b"", {}))
+        demand(GONE, self.delete(f"{box}/{name}"))
+
+    def delete(self, place: str) -> tuple[int, bytes]:
+        return self.ask(Call("DELETE", place, b"", {}), MOST_BYTES)

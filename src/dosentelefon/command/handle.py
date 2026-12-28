@@ -21,6 +21,7 @@ from dosentelefon.command.post import (
     seconds_now,
     shown_facts,
     take_as_done,
+    was_taken,
 )
 from dosentelefon.command.settings import Settings, load_settings
 from dosentelefon.command.terminal import say
@@ -28,6 +29,7 @@ from dosentelefon.device import own_role
 from dosentelefon.envelope import Message
 from dosentelefon.errors import Refused
 from dosentelefon.inbox import known_from
+from dosentelefon.parcel import KIND
 from dosentelefon.roles import check_right
 
 AGAIN = 60
@@ -35,6 +37,7 @@ LOOK = 60
 OTHERS = 10
 PAUSE = 0.2
 SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM)
+CONFIRMED = "is confirmed already"
 
 
 class Stop:
@@ -124,7 +127,18 @@ def why_over(settings: Settings, message: Message) -> str:
         shown_facts(device, message.sender, message.id)
         seen = json.loads((device.folder / "seen").read_bytes())
         known = known_from(seen, device, message.sender)
-    return "is confirmed already" if message.id in known["ids"] else ""
+    return CONFIRMED if message.id in known["ids"] else ""
+
+
+def has_left(settings: Settings, message: Message) -> bool:
+    """
+    Returns: whether the message brought a parcel that was neither taken nor confirmed
+    """
+    return (
+        message.kind == KIND
+        and not was_taken(settings, message)
+        and why_over(settings, message) != CONFIRMED
+    )
 
 
 class Handler:
@@ -144,7 +158,7 @@ class Handler:
 
     def _hand_over(self, message: Message) -> bool:
         """
-        Returns: whether the program took the message and it is confirmed
+        Returns: whether the message needs no other try
         """
         name = name_of(message)
         data = f"{as_json(message)}\n".encode()
@@ -153,7 +167,14 @@ class Handler:
             say(f"{self._program} {reason}, so {name} comes again")
             return False
         try:
-            take_as_done(self._settings, message.sender, message.id)
+            left = has_left(self._settings, message)
+            if left and message.expiry <= seconds_now():
+                say(f"{name} has expired and its parcel was not taken")
+                return True
+            if left:
+                say(f"{self._program} did not take the parcel, so {name} comes again")
+                return False
+            take_as_done(self._settings, message)
         except (OSError, Refused) as error:
             say(f"{name} was taken but not confirmed, so it may come again: {error}")
             return False

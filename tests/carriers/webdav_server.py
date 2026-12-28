@@ -46,6 +46,9 @@ class Handler(BaseHTTPRequestHandler):
         self.answer(200, path.read_bytes())
 
     def on_delete(self, path):
+        if path.name in self.server.locked:
+            self.answer(423)
+            return
         path.unlink()
         self.answer(204)
 
@@ -56,7 +59,12 @@ class Handler(BaseHTTPRequestHandler):
     def on_propfind(self, path):
         found = ElementTree.Element("{DAV:}multistatus")
         for one in [path, *path.iterdir()]:
-            place = f"/dav/{one.relative_to(self.server.root)}" + "/" * one.is_dir()
+            name = (
+                ""
+                if one == self.server.root
+                else str(one.relative_to(self.server.root))
+            )
+            place = f"/dav/{name}" + "/" * (one.is_dir() and name != "")
             response = ElementTree.SubElement(found, "{DAV:}response")
             ElementTree.SubElement(response, "{DAV:}href").text = quote(place)
         self.answer(207, ElementTree.tostring(found))
@@ -64,5 +72,5 @@ class Handler(BaseHTTPRequestHandler):
 
 def make_server(root):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server.root, server.broken = root, set()
+    server.root, server.broken, server.locked = root, set(), set()
     return server

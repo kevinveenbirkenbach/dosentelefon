@@ -1,6 +1,8 @@
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from dataclasses import replace
 from time import monotonic
+from typing import Any
 
 from dosentelefon.carrier import Carrier
 from dosentelefon.device import (
@@ -13,8 +15,9 @@ from dosentelefon.device import (
     own_role,
 )
 from dosentelefon.envelope import KEPT_AFTER_EXPIRY, Message, check_time, unseal
-from dosentelefon.errors import CarrierDown, Refused
+from dosentelefon.errors import CarrierDown, NotGiven, Refused, Spoiled, Unsigned
 from dosentelefon.files import write_whole
+from dosentelefon.parcel import KIND, parcel_name, unseal_parcel
 from dosentelefon.roles import check_right, find_role, key_name
 
 SECONDS = 60
@@ -28,9 +31,9 @@ def open_message(device: Device, sender: str, sealed: bytes, now: int) -> Messag
     """
     message = unseal(sealed, find_role(device.role_list, sender, now).key, device.key)
     if message.sender != sender:
-        raise Refused("the message names another sender")
+        raise Spoiled("the message names another sender")
     if message.recipient != device.role:
-        raise Refused("the message is for another recipient")
+        raise Spoiled("the message is for another recipient")
     check_right(device.role_list, sender, device.role, now)
     return message
 
@@ -65,11 +68,57 @@ def find_gaps(known: dict) -> list[tuple[int, int]]:
     return gaps
 
 
-def drop(carrier: Carrier, box: str, name: str) -> None:
+def drop(carrier: Carrier, box: str, name: str) -> bool:
+    """
+    Returns: whether the carrier did it
+    """
     try:
         carrier.remove(box, name)
     except CarrierDown as reason:
         LOG.warning("%s stays in %s: %s", name, box, reason)
+        return False
+    return True
+
+
+def drop_all(device: Device, carrier: Carrier, message: Message) -> bool:
+    """
+    Returns: whether both went; a message stays as long as its parcel does
+    """
+    box = box_of(message.sender, message.recipient)
+    name = file_name(message, device.key.verify_key)
+    if message.kind == KIND and not drop(carrier, box, parcel_name(name)):
+        return False
+    return drop(carrier, box, name)
+
+
+def confirmed_from(seen: dict, sender: str) -> set[str]:
+    """
+    Returns: the ids confirm was called for, under any key of the sender
+    """
+    own = [known for pair, known in seen.items() if pair.startswith(f"{sender}-")]
+    return {one for known in own for one in known["ids"]}
+
+
+def check_new(message: Message, confirmed: set[str], clock: int, now: int) -> None:
+    if message.id in confirmed:
+        raise Refused("the id was seen before")
+    check_time(message, now)
+    if message.expiry <= clock:
+        raise Refused("the message has expired")
+
+
+def refuse(
+    carrier: Carrier, box: str, name: str, reason: Refused, newest: bool
+) -> None:
+    """
+    Args:
+        newest: whether the file is one of the last MOST_NAMES, which stay when
+            only the signature is wrong, for a newer list may name its key
+    """
+    LOG.warning("refused: %s in %s: %s", name, box, reason)
+    stays = newest and isinstance(reason, Unsigned)
+    if carrier.clears and isinstance(reason, Spoiled) and not stays:
+        drop(carrier, box, name)
 
 
 def read_box(
@@ -78,27 +127,24 @@ def read_box(
     box = box_of(sender, device.role)
     start = name_start(device.role, device.key.verify_key)
     clock = known_from(seen, device, sender)["clock"]
-    own = [known for pair, known in seen.items() if pair.startswith(f"{sender}-")]
-    confirmed = {one for known in own for one in known["ids"]}
-    end, name = monotonic() + SECONDS, f"{start}~"
+    confirmed = confirmed_from(seen, sender)
+    end, name, newest = monotonic() + SECONDS, f"{start}~", True
     while names := carrier.list(box, start, name):
         for name in names:
             if monotonic() > end:
                 raise CarrierDown("it is too slow")
             try:
                 message = open_message(device, sender, carrier.fetch(box, name), now)
-                repeated = message.id in confirmed
-                if repeated or message.expiry + KEPT_AFTER_EXPIRY <= now:
+                late = message.expiry + KEPT_AFTER_EXPIRY <= now
+                over = late or message.id in confirmed
+                if over and drop_all(device, carrier, message):
                     drop(carrier, box, name)
-                if repeated:
-                    raise Refused("the id was seen before")
-                check_time(message, now)
-                if message.expiry <= clock:
-                    raise Refused("the message has expired")
+                check_new(message, confirmed, clock, now)
             except Refused as reason:
-                LOG.warning("refused: %s in %s: %s", name, box, reason)
+                refuse(carrier, box, name, reason, newest)
             else:
                 yield message
+        newest = False
 
 
 def read(
@@ -139,6 +185,69 @@ def read(
     return messages, {sender: missing for sender, missing in gaps.items() if missing}
 
 
+def search_all(
+    device: Device, box: str, name: str, opens: Callable[[bytes], Any], now: int
+) -> Any:
+    """
+    Returns:
+        what opens gives for the first file with this name
+    Raises:
+        CarrierDown when a carrier that may hold the file did not give it
+    """
+    kind = Refused
+    for carrier_name, carrier in carriers_of(device, own_role(device, now)):
+        try:
+            return carrier.search(box, name, opens)
+        except (CarrierDown, Refused) as reason:
+            LOG.warning("no %s from the carrier %s: %s", name, carrier_name, reason)
+            if isinstance(reason, (CarrierDown, NotGiven)):
+                kind = CarrierDown
+    raise kind(f"no carrier gave the file {name}")
+
+
+def open_same(device: Device, wanted: Message, sealed: bytes, now: int) -> Message:
+    """
+    Raises: Spoiled for another message under this name, for anybody can copy one
+    """
+    message = open_message(device, wanted.sender, sealed, now)
+    if replace(message, text="") != replace(wanted, text=""):
+        raise Spoiled("this is another message")
+    return message
+
+
+def read_again(device: Device, message: Message, now: int) -> Message:
+    """
+    Args:
+        message: one that read returned, whose text may be gone
+    Returns:
+        the same one with its text
+    """
+    box = box_of(message.sender, message.recipient)
+    found = search_all(
+        device,
+        box,
+        file_name(message, device.key.verify_key),
+        lambda sealed: open_same(device, message, sealed, now),
+        now,
+    )
+    check_time(found, now)
+    return found
+
+
+def open_parcel(device: Device, message: Message, now: int) -> bytes:
+    """
+    Args:
+        message: one of the kind parcel that read returned
+    """
+    return search_all(
+        device,
+        box_of(message.sender, message.recipient),
+        parcel_name(file_name(message, device.key.verify_key)),
+        lambda sealed: unseal_parcel(sealed, message.text, device.key),
+        now,
+    )
+
+
 def confirm(device: Device, message: Message, now: int) -> None:
     """
     Args:
@@ -151,6 +260,5 @@ def confirm(device: Device, message: Message, now: int) -> None:
     known["ids"][message.id] = [message.number, message.expiry]
     forget_expired(known, message.time)
     write_whole(device.folder / "seen", json.dumps(seen).encode())
-    box = box_of(message.sender, message.recipient)
     for _, carrier in carriers_of(device, me):
-        drop(carrier, box, file_name(message, me.key))
+        drop_all(device, carrier, message)

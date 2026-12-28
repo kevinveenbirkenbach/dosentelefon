@@ -1,26 +1,45 @@
 import os
 import re
+from errno import EISDIR, ENOSYS, EOPNOTSUPP, EPERM
 from pathlib import Path
 
 from nacl.signing import SigningKey
 
 from dosentelefon.command.outcome import WrongUse
 from dosentelefon.errors import Refused
+from dosentelefon.files import write_by
 from dosentelefon.roles import key_name
 
 KEY_FILE = re.compile(r"dosentelefon private key ([0-9a-f]{64})\n?")
 PUBLIC_KEY = re.compile(r"[0-9a-f]{64}")
+NO_LINKS = {ENOSYS, EOPNOTSUPP, EPERM}
 
 
 def open_private(path: str, flags: int) -> int:
     return os.open(path, flags, 0o600)
 
 
+def give_name(unfinished: Path, path: Path) -> None:
+    try:
+        os.link(unfinished, path)
+    except OSError as error:
+        if error.errno not in NO_LINKS:
+            raise
+        open(path, "xb", opener=open_private).close()
+        try:
+            unfinished.replace(path)
+        except BaseException:
+            path.unlink()
+            raise
+
+
 def write_new(path: Path, data: bytes) -> None:
-    with open(path, "xb", opener=open_private) as file:
-        file.write(data)
-        file.flush()
-        os.fsync(file.fileno())
+    if not path.name:
+        raise IsADirectoryError(EISDIR, "it is a folder", str(path))
+    try:
+        write_by(path, data, 0o600, give_name)
+    except (FileExistsError, FileNotFoundError) as error:
+        raise type(error)(error.errno, error.strerror, str(path)) from None
 
 
 def read_private(path: Path) -> str:

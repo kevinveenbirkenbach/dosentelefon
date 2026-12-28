@@ -1,14 +1,10 @@
-import json
 from types import SimpleNamespace
 
 import pytest
 
 from tests.carriers.webdav_server import PASSWORD, USER
 from tests.command._home import Home, call
-
-
-def quoted(**table):
-    return {name: json.dumps(value) for name, value in table.items()}
+from tests.command._host import Host, quoted
 
 
 @pytest.fixture
@@ -36,7 +32,7 @@ def webdav_place(tmp_path, server):
             user=USER,
             password_file="password",
         ),
-        stop=lambda: server.broken.update(("PUT", "PROPFIND", "DELETE")),
+        stop=lambda: server.broken.update(("PUT", "GET", "PROPFIND", "DELETE")),
         start=server.broken.clear,
         server=server,
     )
@@ -74,3 +70,8 @@ def cloud_home(tmp_path, webdav_place, key_files):
 @pytest.fixture(params=["home", "cloud_home"])
 def any_home(request):
     return request.getfixturevalue(request.param)
+
+
+@pytest.fixture
+def host(tmp_path, link_server):
+    return Host(tmp_path, link_server)

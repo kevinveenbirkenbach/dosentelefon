@@ -1,10 +1,12 @@
 import json
 import os
 import stat
+from errno import EPERM
+from pathlib import Path
 
 import pytest
 
-from dosentelefon.command.private import read_private, write_key
+from dosentelefon.command.private import read_private, write_key, write_new
 from dosentelefon.errors import Refused
 from dosentelefon.files import write_whole
 from tests.carriers.webdav_server import PASSWORD
@@ -44,6 +46,64 @@ def test_a_key_file_is_never_written_over(tmp_path):
     done = call("keys", "new", path)
     assert (done.code, "another name" in done.err) == (3, True)
     assert path.read_bytes() == before
+
+
+def test_a_file_that_was_not_written_whole_does_not_stay(tmp_path, monkeypatch):
+    path = tmp_path / "saved"
+
+    def full(_):
+        assert not path.exists()
+        raise OSError("no space left")
+
+    monkeypatch.setattr("os.fsync", full)
+    with pytest.raises(OSError, match="no space left"):
+        write_new(path, b"the work")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_name_may_be_as_long_as_the_disk_allows(tmp_path):
+    path = tmp_path / ("n" * 255)
+    write_new(path, b"the work")
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_a_disk_without_links_gets_new_files_too(tmp_path, monkeypatch):
+    def without(*_):
+        raise PermissionError(EPERM, "no links here")
+
+    monkeypatch.setattr(os, "link", without)
+    path = tmp_path / "saved"
+    write_new(path, b"the work")
+    with pytest.raises(FileExistsError):
+        write_new(path, b"other work")
+    assert list(tmp_path.iterdir()) == [path]
+    assert path.read_bytes() == b"the work"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_a_name_that_was_claimed_for_nothing_is_free_again(tmp_path, monkeypatch):
+    def without(*_):
+        raise PermissionError(EPERM, "not here")
+
+    monkeypatch.setattr(os, "link", without)
+    monkeypatch.setattr(Path, "replace", without)
+    with pytest.raises(PermissionError):
+        write_new(tmp_path / "saved", b"the work")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_folder_nobody_can_list_gets_new_files_too(tmp_path):
+    folder = tmp_path / "closed"
+    folder.mkdir()
+    folder.chmod(0o300)
+    done = call("keys", "new", folder / "anna.key")
+    folder.chmod(0o700)
+    assert (done.code, len(done.out.strip())) == (0, 64)
+
+
+@pytest.mark.parametrize("name", [".", "/"])
+def test_a_folder_is_no_name_for_a_new_file(name):
+    assert call("keys", "new", name).code == 2
 
 
 def test_a_file_that_is_no_key_is_not_taken_as_one(home):
@@ -97,7 +157,8 @@ def test_a_new_file_is_private_before_anything_is_in_it(tmp_path, monkeypatch):
 
     def watched(*arguments):
         number = real(*arguments)
-        rights.append(stat.S_IMODE(os.fstat(number).st_mode))
+        mode = os.fstat(number).st_mode
+        rights.extend([stat.S_IMODE(mode)] if stat.S_ISREG(mode) else [])
         return number
 
     monkeypatch.setattr(os, "open", watched)
@@ -105,7 +166,7 @@ def test_a_new_file_is_private_before_anything_is_in_it(tmp_path, monkeypatch):
     write_key(tmp_path / "anna.key")
     write_whole(tmp_path / "waiting", b"in the clear")
     os.umask(before)
-    assert rights[:2] == [0o600, 0o600]
+    assert rights == [0o600, 0o600]
 
 
 @pytest.mark.parametrize(
