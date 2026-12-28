@@ -5,10 +5,11 @@ from nacl.exceptions import CryptoError
 from nacl.public import SealedBox
 from nacl.signing import SigningKey, VerifyKey
 
-from dosentelefon.errors import Refused
+from dosentelefon.errors import Refused, Spoiled
+from dosentelefon.parcel import KIND, split_parcel
 
 VERSION = 1
-KINDS = ("message", "question", "receipt", "sign-of-life", "handover")
+KINDS = ("message", "question", "receipt", "sign-of-life", "handover", KIND)
 MOST_BYTES = 64 * 1024
 MOST_NUMBER = 10**16 - 1
 LONGEST_LIFE = 7 * 24 * 3600
@@ -65,6 +66,8 @@ def check_text(message: Message) -> None:
         raise Refused("the message is over 64 KiB")
     if SURROGATE.search(message.text):
         raise Refused("the text is not valid Unicode")
+    if message.kind == KIND:
+        split_parcel(message.text)
     if message.kind == "question" and len(split_question(message.text)[1]) < 2:
         raise Refused("the question has fewer than two choices")
 
@@ -126,7 +129,7 @@ def decode(data: bytes) -> Message:
     except ValueError:
         pass
     if message is None or encode(message) != data:
-        raise Refused("the message is not in the fixed byte form")
+        raise Spoiled("the message is not in the fixed byte form")
     return message
 
 
@@ -148,18 +151,18 @@ def unseal(sealed: bytes, sender_key: VerifyKey, recipient_key: SigningKey) -> M
         sender_key: key of the role the message is expected from
     """
     if len(sealed) > MOST_BYTES:
-        raise Refused("the message is over 64 KiB")
+        raise Spoiled("the message is over 64 KiB")
     try:
         signed = SealedBox(recipient_key.to_curve25519_private_key()).decrypt(sealed)
     except CryptoError:
-        raise Refused("the seal does not open with the key of this role") from None
+        raise Spoiled("the seal does not open with the key of this role") from None
     try:
         data = sender_key.verify(signed)
     except CryptoError:
-        raise Refused("the signature is not the one of the sender") from None
+        raise Spoiled("the signature is not the one of the sender") from None
     start = signed_start(recipient_key.verify_key)
     if not data.startswith(start):
-        raise Refused(
+        raise Spoiled(
             "the message was signed for another key than the one of this role"
         )
     return decode(data.removeprefix(start))

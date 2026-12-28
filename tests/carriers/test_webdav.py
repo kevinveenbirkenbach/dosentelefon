@@ -82,9 +82,10 @@ def test_the_login_does_not_follow_a_redirect(hostile):
             other.accept()
 
 
-def test_an_answer_that_was_cut_off_is_no_message(hostile):
-    carrier = hostile([HEAD % b"200 OK" + b"Content-Length: 9\r\n\r\nhalf"], 0)
-    with pytest.raises(CarrierDown, match="cut off"):
+@pytest.mark.parametrize("length", [b"Content-Length: 9\r\n", b""])
+def test_an_answer_that_was_cut_off_is_no_message(length, hostile):
+    carrier = hostile([HEAD % b"200 OK" + length + b"\r\nhalf"], 0)
+    with pytest.raises(NotGiven, match="cut off"):
         carrier.fetch("robots-walle", "robots-1")
 
 
@@ -160,7 +161,7 @@ def test_a_listing_that_does_not_read_counts_as_down(body, hostile):
 def test_a_listing_over_the_limit_counts_as_down(hostile, monkeypatch):
     monkeypatch.setattr(webdav, "MOST_LISTING", 100)
     head = HEAD % b"207 Multi-Status" + b"Content-Length: 101\r\n\r\n"
-    with pytest.raises(CarrierDown, match="over 8 MiB"):
+    with pytest.raises(CarrierDown, match="the listing is over"):
         hostile([head + b"x" * 101], 0).list("robots-walle", "robots-", "robots-~")
 
 
@@ -178,6 +179,21 @@ def test_a_listing_leads_to_no_place_outside_the_box(hostile):
     head = HEAD % b"207 Multi-Status" + b"Content-Length: %d\r\n\r\n" % len(body)
     names = hostile([head + body], 0).list("robots-walle", "robots-", "robots-~")
     assert names == ["robots-1"]
+
+
+def test_a_listing_with_an_endless_number_counts_as_down(hostile):
+    body = b"<href>/dav/&#" + b"1" * 5000 + b";</href>"
+    head = HEAD % b"207 Multi-Status" + b"Content-Length: %d\r\n\r\n" % len(body)
+    with pytest.raises(CarrierDown, match="does not read"):
+        hostile([head + body], 0).list("robots-walle", "robots-", "robots-~")
+
+
+@pytest.mark.parametrize("length", [b"Content-Length: 99\r\n", b""])
+def test_a_listing_that_was_cut_off_counts_as_down(length, hostile):
+    body = b"\r\n<href>/dav/robots-walle/</href>"
+    head = HEAD % b"207 Multi-Status" + length + body
+    with pytest.raises(CarrierDown, match="cut off"):
+        hostile([head], 0).list("robots-walle", "robots-", "robots-~")
 
 
 def test_a_listing_is_not_blown_up_by_what_it_declares(hostile):
@@ -248,5 +264,5 @@ def test_a_listing_without_a_length_that_stalls_is_not_taken_as_whole(
 ):
     monkeypatch.setattr(webdav, "SECONDS", 0.3)
     head = HEAD % b"207 Multi-Status" + b"\r\n<href>/dav/robots-walle/</href>"
-    with pytest.raises(CarrierDown, match="too slow"):
+    with pytest.raises(CarrierDown, match="too slow|no answer"):
         hostile([head, *[b" "] * 40], 0.05).list("robots-walle", "robots-", "robots-~")

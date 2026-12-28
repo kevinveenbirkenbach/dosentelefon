@@ -7,6 +7,7 @@ from nacl.signing import SigningKey
 from dosentelefon.device import Device, set_up
 from dosentelefon.envelope import Message
 from dosentelefon.roles import Role, RoleList, sign_list
+from tests.carriers._link_server import make_link_server
 from tests.carriers.webdav_server import make_server
 from tests.memory_carrier import MemoryCarrier
 from tests.samples import DAY, NOW
@@ -73,12 +74,22 @@ def robots(devices, carriers):
     return replace(devices["robots"], carriers=carriers)
 
 
-@pytest.fixture
-def server(tmp_path):
-    root = tmp_path / "served"
-    root.mkdir()
-    server = make_server(root)
+def served(server):
     threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     yield server
     server.shutdown()
     server.server_close()
+
+
+@pytest.fixture
+def server(tmp_path):
+    root = tmp_path / "served"
+    root.mkdir()
+    yield from served(make_server(root))
+
+
+@pytest.fixture
+def link_server(tmp_path):
+    root = tmp_path / "postbox"
+    root.mkdir()
+    yield from served(make_link_server(root))

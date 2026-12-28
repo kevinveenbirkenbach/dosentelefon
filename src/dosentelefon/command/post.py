@@ -11,12 +11,14 @@ from dosentelefon import inbox, outbox
 from dosentelefon.carrier import FILE_NAME
 from dosentelefon.command.opened import check_carriers, open_device
 from dosentelefon.command.outcome import Code, WrongUse
+from dosentelefon.command.private import write_new
 from dosentelefon.command.settings import Settings, load_settings
 from dosentelefon.command.terminal import drop_output, harmless, in_width, moment, say
 from dosentelefon.device import Device
 from dosentelefon.envelope import KEPT_AFTER_EXPIRY, MOST_BYTES, Message
 from dosentelefon.errors import Refused
 from dosentelefon.files import write_whole
+from dosentelefon.parcel import KIND, MOST_PARCEL
 from dosentelefon.roles import key_name
 
 
@@ -42,6 +44,14 @@ def waiting_in(folder: Path) -> list[Path]:
     return sorted(path for path in paths if FILE_NAME.fullmatch(path.name))
 
 
+def read_parcel(path: Path) -> bytes:
+    """
+    Returns: what the file holds, one byte more than a parcel may have at most
+    """
+    with path.open("rb") as file:
+        return file.read(MOST_PARCEL + 1)
+
+
 def send(arguments: Namespace) -> Code:
     settings = load_settings(arguments.settings)
     if sys.stdin is None:
@@ -53,10 +63,16 @@ def send(arguments: Namespace) -> Code:
         text = data.decode()
     except UnicodeDecodeError:
         raise WrongUse("the text is not in UTF-8; convert it first") from None
+    parcel = None if arguments.parcel is None else read_parcel(arguments.parcel)
+    if (parcel is None) == (arguments.kind == KIND):
+        raise WrongUse(f"--kind {KIND} and --parcel FILE belong together")
     with open_device(settings) as device:
         now = seconds_now()
-        message = outbox.send(
-            device, arguments.role, arguments.kind, text, now, now + arguments.lives
+        end = now + arguments.lives
+        message = (
+            outbox.send(device, arguments.role, arguments.kind, text, now, end)
+            if parcel is None
+            else outbox.send_parcel(device, arguments.role, (text, parcel), now, end)
         )
     try:
         print(message.id, flush=True)
@@ -187,6 +203,21 @@ def take_as_done(settings: Settings, sender: str, id: str) -> None:
     with open_device(settings) as device:
         facts = shown_facts(device, sender, id)
         inbox.confirm(device, Message(**facts, text=""), seconds_now())
+
+
+def take(arguments: Namespace) -> Code:
+    settings = load_settings(arguments.settings)
+    with open_device(settings) as device:
+        now = seconds_now()
+        found = [
+            one
+            for one in inbox.read(device, now)[0]
+            if (one.sender, one.id, one.kind) == (arguments.sender, arguments.id, KIND)
+        ]
+        if not found:
+            raise Refused(f"{arguments.sender} has no parcel {arguments.id} here")
+        write_new(arguments.file, inbox.open_parcel(device, found[0], now))
+    return Code.DONE
 
 
 def confirm(arguments: Namespace) -> Code:

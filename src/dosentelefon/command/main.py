@@ -4,11 +4,11 @@ from argparse import ArgumentParser, ArgumentTypeError, Namespace
 from collections.abc import Callable
 from pathlib import Path
 
-from dosentelefon.command import handle, lists, post, state
+from dosentelefon.command import handle, joining, lists, post, state
 from dosentelefon.command.outcome import Code, WrongUse
 from dosentelefon.command.terminal import drop_output, prepare_output, say
 from dosentelefon.envelope import KINDS
-from dosentelefon.errors import Refused
+from dosentelefon.errors import CarrierDown, Refused
 
 LIFE = re.compile(r"([1-9][0-9]{0,5})([smhd])")
 SECONDS = re.compile(r"0*([1-9][0-9]{0,4})")
@@ -112,6 +112,12 @@ def add_message_commands(commands: Commands) -> None:
         metavar="TIME",
         help="how long it counts, such as 90m, 12h or 7d; 7d is the most",
     )
+    send.add_argument(
+        "--parcel",
+        type=Path,
+        metavar="FILE",
+        help="a file of 64 MiB at most that goes with a message of the kind parcel",
+    )
     commands.add_for_device("deliver", "hand over all that waits", post.deliver)
     read = commands.add_for_device(
         "read", "print new messages and gaps; confirms nothing", post.read
@@ -119,11 +125,67 @@ def add_message_commands(commands: Commands) -> None:
     read.add_argument(
         "--json", action="store_true", help="one JSON object per line, for programs"
     )
+    take = commands.add_for_device(
+        "take",
+        "save the parcel of a message in a new file; confirms nothing",
+        post.take,
+    )
+    take.add_argument("sender", metavar="SENDER", help="who wrote it")
+    take.add_argument("id", metavar="ID", help="the id that read printed")
+    take.add_argument("file", type=Path, metavar="FILE", help="the new file")
     confirm = commands.add_for_device(
         "confirm", "take one message as done, so that it comes no more", post.confirm
     )
     confirm.add_argument("sender", metavar="SENDER", help="who wrote it")
     confirm.add_argument("id", metavar="ID", help="the id that read printed")
+
+
+def add_postbox_commands(commands: Commands) -> None:
+    invite = commands.add_for_device(
+        "invite",
+        "print an invitation for one new role with a one-time word",
+        joining.invite,
+    )
+    invite.add_argument(
+        "--lives",
+        type=life,
+        required=True,
+        metavar="TIME",
+        help="how long the role counts",
+    )
+    for name, text in (("--adds", "adds files"), ("--reads", "reads files")):
+        invite.add_argument(
+            name, required=True, metavar="ADDRESS", help=f"the link that only {text}"
+        )
+    admit = commands.add_for_device(
+        "admit", "take in the roles that answered their invitation", joining.admit
+    )
+    admit.add_argument(
+        "--key",
+        type=Path,
+        required=True,
+        metavar="FILE",
+        help="the key file of the owner",
+    )
+    join = commands.add(
+        "join", "answer an invitation and set this device up", joining.join
+    )
+    join.add_argument(
+        "file", type=Path, metavar="INVITATION", help="what invite printed"
+    )
+    join.add_argument(
+        "--folder", type=Path, required=True, metavar="FOLDER", help="a new folder"
+    )
+    join.add_argument(
+        "--seconds",
+        type=time_limit,
+        required=True,
+        metavar="NUMBER",
+        help="how long to wait for the owner",
+    )
+    commands.add_for_device(
+        "clean", "remove old and foreign files from the postbox", joining.clean
+    )
 
 
 def add_handle_command(commands: Commands) -> None:
@@ -164,6 +226,7 @@ def make_parser() -> ArgumentParser:
         )
     )
     add_message_commands(commands)
+    add_postbox_commands(commands)
     add_handle_command(commands)
     commands.add_for_device(
         "status",
@@ -185,6 +248,9 @@ def main() -> Code:
     except Refused as reason:
         say(reason)
         return Code.REFUSED
+    except CarrierDown as reason:
+        say(f"the carrier does not answer; try again later: {reason}")
+        return Code.CARRIER_DOWN
     except (FileNotFoundError, IsADirectoryError, NotADirectoryError) as error:
         say(f"there is no file {error.filename}; make it or correct its name")
         return Code.WRONG_USE

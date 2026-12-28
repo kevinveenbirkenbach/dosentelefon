@@ -19,7 +19,7 @@ from dosentelefon.command.post import Found
 from dosentelefon.command.settings import load_settings
 from dosentelefon.envelope import Message
 from dosentelefon.errors import Refused
-from tests.command._home import finish, start, words_of
+from tests.command._home import SCRIPT, finish, start, words_of
 
 PROGRAMS = Path(__file__).with_name("programs")
 UNITS = Path(__file__).parents[2] / "systemd"
@@ -68,6 +68,27 @@ def test_a_message_that_failed_comes_again_and_blocks_no_other(any_home, diary):
     assert handle(any_home).code == 4
     any_home.stop()
     assert handle(any_home).code == 5
+
+
+def test_a_program_takes_the_parcel_of_its_message(home, tmp_path, monkeypatch):
+    work, saved = tmp_path / "work.zip", tmp_path / "saved"
+    work.write_bytes(b"the work" * 1000)
+    saved.mkdir()
+    monkeypatch.setenv("TAKE", f"{SCRIPT}\n{home.folder / 'ben.toml'}\n{saved}")
+    words = ("--kind", "parcel", "--lives", "1d", "--parcel", work)
+    assert home.run("anna", "send", "ben", *words, text="done").code == 0
+    assert home.run("anna", "deliver").code == 0
+    done = handle_with(home, 60, "_take.py")
+    assert done.code == 0, done.err
+    assert [path.read_bytes() for path in saved.iterdir()] == [work.read_bytes()]
+    assert handle_with(home, 60, "_take.py").code == 4
+
+
+def test_a_parcel_without_an_end_is_refused(home):
+    words = ("--kind", "parcel", "--lives", "1d", "--parcel", "/dev/zero")
+    done = home.run("anna", "send", "ben", *words, text="done")
+    assert done.code != 0
+    assert "64 MiB" in done.err
 
 
 def test_the_program_gets_a_text_only_on_standard_input(home, diary, tmp_path):

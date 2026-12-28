@@ -6,6 +6,7 @@ from dosentelefon.errors import CarrierDown, Refused
 
 class MemoryCarrier:
     def __init__(self):
+        self.clears = False
         self.files = {}
         self.down = False
         self.lose_answers = False
@@ -31,6 +32,9 @@ class MemoryCarrier:
         if (box, name) not in self.files:
             raise Refused("there is no such file")
         return self.files[box, name]
+
+    def search(self, box, name, opens):
+        return opens(self.fetch(box, name))
 
     def remove(self, box, name):
         if self.down or self.keeps_files:

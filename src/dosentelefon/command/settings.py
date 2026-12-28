@@ -1,22 +1,60 @@
 import re
+import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from time import monotonic
+from typing import Any
 from urllib.parse import urlsplit
 
 from nacl.signing import SigningKey
 
 from dosentelefon.carrier import Carrier
 from dosentelefon.carriers.folder import FolderCarrier
+from dosentelefon.carriers.postbox import PostboxCarrier
 from dosentelefon.carriers.webdav import WebdavCarrier
-from dosentelefon.command.entries import entries, read_toml
 from dosentelefon.command.outcome import WrongUse
 from dosentelefon.command.private import load_key, read_private
-from dosentelefon.errors import CarrierDown, NotGiven
+from dosentelefon.errors import CarrierDown, NotGiven, TooMany
+from dosentelefon.parcel import START
 
 PATIENCE = 10
 ADDRESS = re.compile(r"[!-~]+")
+NOBODY = ("anonymous", "")
+WORDS = {
+    str: "a text in quotes",
+    int: "a number",
+    list: "a list of texts",
+    dict: "a table",
+    date: "a date",
+}
+
+
+def read_toml(text: str, path: Path) -> dict:
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        raise WrongUse(f"{path} is no valid TOML, correct it: {error}") from None
+
+
+def entries(table: dict, place: str, /, **kinds: type) -> list:
+    """
+    Args:
+        kinds: the type of each entry; the values come back in this order
+    """
+    if set(table) != set(kinds) or not all(
+        fits(table[name], kind) for name, kind in kinds.items()
+    ):
+        needed = ", ".join(f"{name} ({WORDS[kind]})" for name, kind in kinds.items())
+        raise WrongUse(f"{place} needs these entries and no other: {needed}")
+    return [table[name] for name in kinds]
+
+
+def fits(value: object, kind: type) -> bool:
+    if kind is list:
+        return type(value) is list and all(type(one) is str for one in value)
+    return isinstance(value, kind)
 
 
 class WatchedCarrier:
@@ -35,13 +73,16 @@ class WatchedCarrier:
         self.down = False
         self.missed = False
         self.unread = set()
+        self.clears = carrier.clears
 
-    def _ask(self, call: Callable, *words: str | bytes) -> list[str] | bytes | None:
+    def _ask(self, call: Callable, *words: Any) -> Any:
         if self._stalled:
             raise CarrierDown("it took too long before")
         begin = monotonic()
         try:
             return call(*words)
+        except TooMany:
+            raise
         except (CarrierDown, NotGiven):
             self._stalled = monotonic() - begin >= PATIENCE
             raise
@@ -52,7 +93,7 @@ class WatchedCarrier:
         except CarrierDown:
             self.down = True
             raise
-        self.taken += 1
+        self.taken += not name.startswith(START)
 
     def list(self, box: str, start: str, before: str) -> list[str]:
         self.unread.add(box)
@@ -62,14 +103,26 @@ class WatchedCarrier:
         return names
 
     def fetch(self, box: str, name: str) -> bytes:
+        return self._fetch(self._carrier.fetch, box, name)
+
+    def search(self, box: str, name: str, opens: Callable[[bytes], Any]) -> Any:
+        return self._fetch(self._carrier.search, box, name, opens)
+
+    def _fetch(self, call: Callable, *words: Any) -> Any:
         try:
-            return self._ask(self._carrier.fetch, box, name)
+            return self._ask(call, *words)
         except NotGiven:
             self.missed = True
             raise
 
     def remove(self, box: str, name: str) -> None:
         self._ask(self._carrier.remove, box, name)
+
+    def found(self) -> None:
+        self._carrier.found()
+
+    def clean(self, roles: set[str], now: int, tell: Callable) -> bool:
+        return self._carrier.clean(roles, now, tell)
 
 
 @dataclass(frozen=True)
@@ -107,12 +160,23 @@ def make_carrier(table: dict, place: str, home: Path) -> Carrier:
     if table.get("kind") == "folder":
         _, path = entries(table, place, kind=str, path=str)
         return FolderCarrier(place_in(home, path))
-    if table.get("kind") != "webdav":
-        raise WrongUse(f'{place} needs kind = "folder" or kind = "webdav"')
-    _, address, user, file = entries(
+    if table.get("kind") == "postbox" and "address" not in table:
+        _, adds, reads = entries(table, place, kind=str, adds=str, reads=str)
+        links = (reach(link, *NOBODY, place) for link in (adds, reads))
+        return PostboxCarrier(*links, False)
+    if table.get("kind") not in ("webdav", "postbox"):
+        raise WrongUse(
+            f'{place} needs kind = "folder", kind = "webdav" or kind = "postbox"'
+        )
+    kind, address, user, file = entries(
         table, place, kind=str, address=str, user=str, password_file=str
     )
     password = read_private(place_in(home, file)).removesuffix("\n")
+    server = reach(address, user, password, place)
+    return server if kind == "webdav" else PostboxCarrier(server, server, True)
+
+
+def reach(address: str, user: str, password: str, place: str) -> WebdavCarrier:
     try:
         check_address(address)
         return WebdavCarrier(address, user, password)

@@ -173,8 +173,10 @@ run `dosentelefon list replace --settings FILE LIST` on every device.
 | `confirm SENDER ID` | takes one message as done; `read` never does that by itself |
 | `status` | shows what waits, which carriers answer and when the role ends |
 | `handle --seconds NUMBER PROGRAM` | gives each new message to a program, see below |
+| `take SENDER ID FILE` | saves the file that came with a message, see [Parcels](#parcels) |
+| `invite`, `join`, `admit`, `clean` | let new roles in, see [One postbox](#one-postbox-for-many-guests) |
 
-All calls except `keys new`, `list sign` and `list show` also need `--settings FILE`, the settings
+All calls except `keys new`, `list sign`, `list show` and `join` also need `--settings FILE`, the settings
 file of the device. `KIND` is one of the kinds named in [How it works](#how-it-works). `TIME` is a
 number with `s`, `m`, `h` or `d`, such as `90m`, and at most `7d`. In a new terminal run
 `source venv/bin/activate` first.
@@ -302,8 +304,8 @@ Send Ben a message as above. Within a minute it stands in `~/messages.jsonl`.
 5. `replace_list` takes a newer signed list and refuses an older one. Build the `Device` anew with the
    list it returns; a `Device` that is already there goes on with the old one.
 
-The kinds of a message are `message`, `question`, `receipt`, `sign-of-life` and `handover`. A
-question carries its choices in its text; `join_question` and `split_question` write and read it.
+The kinds of a message are `message`, `question`, `receipt`, `sign-of-life`, `handover` and
+`parcel`. A question carries its choices in its text; `join_question` and `split_question` write and read it.
 All times are seconds since 1970. A message lives seven days at most and has 64 KiB at most.
 
 ## Carriers
@@ -312,15 +314,81 @@ All times are seconds since 1970. A message lives seven days at most and has 64 
 | --- | --- |
 | `dosentelefon.carriers.folder.FolderCarrier` | in a plain folder, such as a shared disk |
 | `dosentelefon.carriers.webdav.WebdavCarrier` | on a server that speaks WebDAV, such as Nextcloud |
+| `dosentelefon.carriers.postbox.PostboxCarrier` | in one Nextcloud folder that all roles share by two links |
 
-Each pair of roles has one folder, named after both in the order of the alphabet: `anna-ben`. You
+With the first two each pair of roles has one folder, named after both in the order of the alphabet: `anna-ben`. You
 create it and share it with these two only. The library never creates it, so that a disk that is not
 there does not swallow a message. Make it a real folder: a link in its place is followed.
 
-Your own carrier is any object with `put`, `list`, `fetch` and `remove`, as `dosentelefon.carrier`
-describes them. `put`, `list` and `remove` raise `CarrierDown` when the store fails. `fetch` raises
-`Refused` for a file it cannot give, or its kind `NotGiven` when the file may be good and the store
-failed, and `CarrierDown` when nothing answers.
+Your own carrier is any object with `clears`, `put`, `list`, `fetch`, `search` and `remove`, as
+`dosentelefon.carrier` describes them. `put`, `list` and `remove` raise `CarrierDown` when the store
+fails. `fetch` and `search` raise `Refused` for a file they cannot give, or its kind `NotGiven` when
+the file may be good and the store failed, and `CarrierDown` when nothing answers.
+
+## One postbox for many guests
+
+A postbox is one folder on a Nextcloud with two links: one only adds files, one only reads them. A
+new role, such as an agent on a rented computer, gets an invitation and makes its own key. Its
+private key never leaves its computer.
+
+```mermaid
+flowchart LR
+    H["Host<br/>invite, admit, clean"] -->|"invitation with a one-time word"| G["Guest<br/>join: makes its own key"]
+    G -->|"sealed answer"| P["Postbox<br/>sees only sealed files"]
+    P --> H
+    H -->|"signed list, sealed parcels"| P
+    P --> G
+```
+
+The host is a role of its own on the list. Its settings name the folder with the login that may
+delete files:
+
+```toml
+[carriers.cloud]
+kind = "postbox"
+address = "https://cloud.example/remote.php/dav/files/host/postbox"
+user = "host"
+password_file = "cloud.password"
+```
+
+| Call | Who | What it does |
+| --- | --- | --- |
+| `invite --lives TIME --adds LINK --reads LINK` | host | prints an invitation for one new role |
+| `join INVITATION --folder FOLDER --seconds NUMBER` | guest | makes a key, answers the invitation and waits for its list |
+| `admit --key FILE` | host | takes in each new role that one guest answered for with the right word; `FILE` is the key of the owner of the list |
+| `clean` | host | removes files that are over 14 days old or dated in the future, or that no message or no known role explains |
+
+The host calls `admit` and `clean` again and again, for example with a timer. The links have the
+form `https://cloud.example/public.php/dav/files/TOKEN`, which Nextcloud knows from version 29 on.
+Take an empty folder: the first `invite` marks it as a postbox, and `clean` empties no other one.
+When `join` ends before the host has answered, call it again with the same folder.
+
+- **Hand an invitation over in secret.** Whoever holds it can join as this role. It counts once, and
+  only until the role ends. When two answer before `admit` runs, nobody joins; a guest that starts
+  over in a new folder counts as a second one. When a stranger was faster, your guest never gets its
+  list: take the role off the list then, as `list show` prints it from the file `list` in the folder
+  of the device, with a higher number, `list sign` and `list replace`. An invitation also holds both
+  links, so make new ones after one was lost.
+- **A guest knows the host and nobody else.** Its list has these two roles only, and it can write to
+  the host only.
+- **All guests see the names of all files**, with their time, sender and recipient. A role made by
+  `invite` has a random name, so this tells who is busy, not who it is.
+- **Guests can get in each other's way.** A guest can neither read, change, forge nor delete the mail
+  of another one. But it can add junk, also under foreign names, until the postbox is full or so
+  slow that nobody gets on. Set a limit for the folder on your server, and give guests that do not
+  trust each other a postbox each.
+
+### Parcels
+
+A message of the kind `parcel` brings a file of 64 MiB at most:
+
+```bash
+echo "The finished work" | dosentelefon send host --settings FILE --kind parcel --lives 1d --parcel work.zip
+```
+
+The text that arrives begins with a line that names the hash and the size of the file. `take SENDER
+ID NEWFILE` opens the parcel, checks both and saves it; `confirm` then removes message and parcel. A
+program started by `handle` calls `take` itself. Treat the file as you treat any file of a stranger.
 
 ## What it does not protect against
 

@@ -1,0 +1,277 @@
+import time
+from dataclasses import replace
+
+import pytest
+
+from dosentelefon.carriers.postbox import FLAT, MARKER, PostboxCarrier
+from dosentelefon.carriers.webdav import Call, WebdavCarrier
+from dosentelefon.command.settings import WatchedCarrier
+from dosentelefon.errors import CarrierDown, Refused, TooMany
+from dosentelefon.inbox import confirm, open_parcel, read
+from dosentelefon.outbox import deliver, send, send_parcel
+from tests.carriers.webdav_server import PASSWORD, USER
+from tests.samples import DAY
+
+NOBODY = ("anonymous", "")
+DATA = bytes(range(256)) * 4096
+
+
+@pytest.fixture
+def now():
+    return int(time.time())
+
+
+@pytest.fixture
+def ends(link_server):
+    """The postbox as its owner, who clears it, and as a guest with both links."""
+    base = f"http://127.0.0.1:{link_server.server_port}"
+    own = WebdavCarrier(f"{base}/dav", USER, PASSWORD)
+    adds, reads = (
+        WebdavCarrier(f"{base}/{link}", *NOBODY) for link in ("adds", "reads")
+    )
+    return PostboxCarrier(own, own, True), PostboxCarrier(adds, reads, False)
+
+
+@pytest.fixture
+def pair(ends, devices, role_list):
+    late = {
+        name: replace(role, expiry=role.expiry + 10_000 * DAY)
+        for name, role in role_list.roles.items()
+    }
+    late_list = replace(role_list, roles=late)
+    return tuple(
+        replace(devices[name], carriers={"first": end}, role_list=late_list)
+        for name, end in (("robots", ends[0]), ("walle", ends[1]))
+    )
+
+
+def names_in(server):
+    return sorted(path.name for path in server.root.iterdir())
+
+
+def test_a_guest_and_the_owner_talk_and_the_owner_clears(pair, link_server, now):
+    owner, guest = pair
+    order = send_parcel(owner, "walle", ("your order", DATA), now, now + DAY)
+    deliver(owner, now)
+    assert read(guest, now)[0] == [order]
+    assert open_parcel(guest, order, now) == DATA
+    confirm(guest, order, now)
+    assert read(guest, now)[0] == []
+    assert len(names_in(link_server)) == 2
+    answer = send_parcel(guest, "robots", ("my package", DATA[::-1]), now, now + DAY)
+    deliver(guest, now)
+    assert read(owner, now)[0] == [answer]
+    assert open_parcel(owner, answer, now) == DATA[::-1]
+    confirm(owner, answer, now)
+    assert len(names_in(link_server)) == 2
+
+
+def test_a_name_tells_time_recipient_sender_and_a_hash_only(pair, link_server, now):
+    owner, _ = pair
+    send_parcel(owner, "walle", ("your order", DATA), now, now + DAY)
+    deliver(owner, now)
+    found = [FLAT.fullmatch(name) for name in names_in(link_server)]
+    assert all(found)
+    assert {one.group(2, 3) for one in found} == {("walle", "robots")}
+    assert sorted(one.group(6) for one in found) == ["msg", "zip"]
+    assert all(abs(int(one.group(1)) - now) < 60 for one in found)
+
+
+@pytest.mark.parametrize("method", ["PUT", "GET", "DELETE", "PROPFIND", "MOVE"])
+def test_the_links_of_the_test_server_allow_no_more_than_nextcloud(method, ends):
+    _, guest = ends
+    good = (200, 201, 207, 404)
+    call = Call(method, "x", b"", {"Destination": "/dav/y"})
+    adds = guest._adds.ask(call, 10)[0]
+    reads = guest._reads.ask(call, 10)[0]
+    assert (adds in good) == (method == "PUT")
+    assert (reads in good) == (method in ("GET", "PROPFIND"))
+
+
+def test_a_message_that_was_uploaded_twice_counts_once(pair, link_server, now):
+    owner, guest = pair
+    sent = send(guest, "robots", "message", "once", now, now + DAY)
+    deliver(guest, now)
+    [path] = link_server.root.iterdir()
+    later = path.name.replace(path.name[:10], str(int(path.name[:10]) + 1), 1)
+    path.with_name(later).write_bytes(path.read_bytes())
+    owner.carriers["first"]._until = 0
+    assert read(owner, now)[0] == [sent]
+    confirm(owner, sent, now)
+    assert names_in(link_server) == []
+
+
+def test_what_nobody_on_the_list_signed_is_removed_by_the_owner_only(
+    pair, link_server, now
+):
+    owner, guest = pair
+    name = f"{now}-robots-walle-{'ab' * 8}-{'cd' * 8}.msg"
+    (link_server.root / name).write_bytes(b"junk")
+    read(guest, now)
+    assert names_in(link_server) == [name]
+    assert read(owner, now)[0] == []
+    assert names_in(link_server) == []
+
+
+def shadow(server, ending):
+    """
+    Returns: the name of junk that claims to be an earlier upload of the only such file
+    """
+    [path] = server.root.glob(f"*.{ending}")
+    junk = path.with_name(path.name.replace(path.name[:10], "1000000000", 1))
+    junk.write_bytes(b"junk")
+    return junk.name
+
+
+@pytest.mark.parametrize("sender", [0, 1])
+def test_junk_under_the_name_of_a_message_takes_nothing_away(
+    pair, link_server, now, sender
+):
+    one, other = pair[sender], pair[1 - sender]
+    sent = send_parcel(one, other.role, ("the work", DATA), now, now + DAY)
+    deliver(one, now)
+    shadow(link_server, "msg")
+    shadow(link_server, "zip")
+    assert read(other, now)[0] == [sent]
+    assert open_parcel(other, sent, now) == DATA
+    assert read(other, now)[0] == [sent]
+    confirm(other, sent, now)
+    assert read(other, now)[0] == []
+
+
+def test_a_parcel_goes_with_its_message_that_nobody_read_in_time(
+    pair, link_server, now
+):
+    owner, guest = pair
+    send_parcel(guest, "robots", ("too late", DATA), now, now + 60)
+    deliver(guest, now)
+    assert read(owner, now + 3 * DAY)[0] == []
+    assert names_in(link_server) == []
+
+
+def test_clean_goes_on_after_a_file_that_stays(ends, link_server, now):
+    owner = ends[0]
+    owner.found()
+    locked = ["a.txt", "b.txt", "c.txt", "d.txt"]
+    for name in (*locked, "e.txt"):
+        (link_server.root / name).touch()
+    link_server.locked.update(locked)
+    told = {}
+    assert not owner.clean(set(), now, told.__setitem__)
+    assert names_in(link_server) == [*locked, MARKER]
+    assert "423" in told["a.txt"]
+
+
+def test_clean_stops_once_the_server_went_silent(ends, link_server, now, monkeypatch):
+    def silent(*_):
+        raise CarrierDown("no answer")
+
+    owner = ends[0]
+    owner.found()
+    for number in range(9):
+        (link_server.root / f"{number}.txt").touch()
+    monkeypatch.setattr(owner._reads, "delete", silent)
+    told = {}
+    with pytest.raises(CarrierDown):
+        owner.clean(set(), now, told.__setitem__)
+    assert len(told) == 2
+
+
+def test_an_answer_that_refuses_is_not_silence(ends, link_server, now, monkeypatch):
+    owner = ends[0]
+    owner.found()
+    for number in range(6):
+        (link_server.root / f"{number}.txt").touch()
+    turns = iter([None, None, (423, b""), None, None, (204, b"")])
+
+    def answer(*_):
+        turn = next(turns)
+        if turn is None:
+            raise CarrierDown("no answer")
+        return turn
+
+    monkeypatch.setattr(owner._reads, "delete", answer)
+    told = {}
+    assert not owner.clean(set(), now, told.__setitem__)
+    assert len(told) == 6
+
+
+def test_clean_ends_in_time_and_goes_on_the_next_time(
+    ends, link_server, now, monkeypatch
+):
+    owner = ends[0]
+    owner.found()
+    (link_server.root / "a.txt").touch()
+    with monkeypatch.context() as short:
+        short.setattr("dosentelefon.carriers.postbox.PARCEL_SECONDS", -1)
+        with pytest.raises(CarrierDown, match="too slow"):
+            owner.clean(set(), now, print)
+    assert owner.clean(set(), now, lambda *_: None)
+    assert names_in(link_server) == [MARKER]
+
+
+def test_many_files_of_one_name_do_not_close_the_postbox(ends, monkeypatch):
+    guest = ends[1]
+    for data in (b"one", b"two"):
+        guest.put("robots-walle", "robots-1", data)
+    monkeypatch.setattr("dosentelefon.carriers.postbox.SECONDS", -1)
+    monkeypatch.setattr("dosentelefon.command.settings.PATIENCE", 0)
+    watched = WatchedCarrier(guest)
+    with pytest.raises(TooMany):
+        watched.search("robots-walle", "robots-1", bytes)
+    assert watched.list("robots-walle", "robots-", "robots-~")
+
+
+def test_two_uploads_of_one_name_in_one_second_are_two_files(ends, link_server):
+    guest = ends[1]
+    for data in (b"one", b"two"):
+        guest.put("robots-walle", "robots-1", data)
+    names = names_in(link_server)
+    assert len(names) == 2
+    assert all(map(FLAT.fullmatch, names))
+
+
+def test_a_folder_with_other_files_is_no_postbox_and_is_never_cleaned(
+    ends, link_server, now
+):
+    owner = ends[0]
+    (link_server.root / "photo.jpg").touch()
+    with pytest.raises(Refused, match="no postbox"):
+        owner.clean(set(), now, print)
+    with pytest.raises(Refused, match="other files"):
+        owner.found()
+    assert names_in(link_server) == ["photo.jpg"]
+
+
+def test_clean_removes_old_foreign_and_misnamed_files_only(ends, link_server, now):
+    owner = ends[0]
+    owner.found()
+    mark = f"{'ab' * 8}-{'cd' * 8}"
+    kept = [
+        f"{now - 13 * DAY}-robots-walle-{mark}.zip",
+        f"{now}-walle-robots-{mark}.msg",
+    ]
+    away = {
+        f"{now - 14 * DAY}-robots-walle-{mark}.zip": "14 days",
+        f"{now}-robots-stranger-{mark}.msg": "a role that does not count",
+        f"{now + DAY}-robots-walle-{mark}.msg": "future",
+        "hello.txt": "its name",
+        " blank & more ": "its name",
+        f"{now}-robots-walle-{mark} (2).msg": "its name",
+    }
+    for name in (*kept, *away):
+        (link_server.root / name).write_bytes(b"x")
+    told = {}
+    assert owner.clean({"robots", "walle"}, now, told.__setitem__)
+    assert names_in(link_server) == sorted([*kept, MARKER])
+    assert set(told) == set(away)
+    assert all(reason in told[name] for name, reason in away.items())
+
+
+def test_a_link_that_ended_counts_as_a_carrier_that_is_down(link_server):
+    base = f"http://127.0.0.1:{link_server.server_port}/gone"
+    gone = WebdavCarrier(base, *NOBODY)
+    with pytest.raises(CarrierDown):
+        PostboxCarrier(gone, gone, False).put("robots-walle", "robots-1", b"x")
+    with pytest.raises(CarrierDown):
+        PostboxCarrier(gone, gone, False).list("robots-walle", "robots-", "robots-~")

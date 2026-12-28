@@ -1,13 +1,20 @@
 import heapq
 import re
-from collections.abc import Iterable
-from typing import Protocol
+from collections.abc import Callable, Iterable
+from typing import Any, Protocol
 
 FILE_NAME = re.compile(r"[a-z0-9_-]{1,100}")
 MOST_NAMES = 100
 
 
 class Carrier(Protocol):
+    """
+    Args:
+        clears: whether read removes a file that can never become a message
+    """
+
+    clears: bool
+
     def put(self, box: str, name: str, data: bytes) -> None: ...
 
     def list(self, box: str, start: str, before: str) -> list[str]:
@@ -19,6 +26,15 @@ class Carrier(Protocol):
         """
 
     def fetch(self, box: str, name: str) -> bytes: ...
+
+    def search(self, box: str, name: str, opens: Callable[[bytes], Any]) -> Any:
+        """
+        Args:
+            opens: gives what is in a file of 64 MiB at most, or raises Refused
+        Returns:
+            what opens gives for the file with this name; where others can add one
+            with the same name, for the first that opens does not refuse
+        """
 
     def remove(self, box: str, name: str) -> None: ...
 

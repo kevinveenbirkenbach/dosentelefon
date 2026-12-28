@@ -6,11 +6,10 @@ from pathlib import Path
 from nacl.exceptions import CryptoError
 from nacl.signing import VerifyKey
 
-from dosentelefon.command.entries import entries, read_toml
 from dosentelefon.command.opened import SECONDS, locked, owner_of
 from dosentelefon.command.outcome import Code, WrongUse
 from dosentelefon.command.private import PUBLIC_KEY, load_key, write_key, write_new
-from dosentelefon.command.settings import load_settings
+from dosentelefon.command.settings import entries, load_settings, read_toml
 from dosentelefon.command.terminal import moment
 from dosentelefon.device import replace_list
 from dosentelefon.roles import Role, RoleList, key_name, open_list, sign_list

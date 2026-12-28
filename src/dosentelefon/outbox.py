@@ -1,7 +1,8 @@
 import json
 import secrets
+from pathlib import Path
 
-from dosentelefon.carrier import FILE_NAME
+from dosentelefon.carrier import FILE_NAME, Carrier
 from dosentelefon.device import LOG, Device, box_of, carriers_of, file_name, own_role
 from dosentelefon.envelope import (
     KEPT_AFTER_EXPIRY,
@@ -15,6 +16,13 @@ from dosentelefon.envelope import (
 )
 from dosentelefon.errors import CarrierDown, Refused
 from dosentelefon.files import write_whole
+from dosentelefon.parcel import (
+    KIND,
+    join_parcel,
+    parcel_name,
+    seal_parcel,
+    split_parcel,
+)
 from dosentelefon.roles import check_right, find_role
 
 
@@ -55,6 +63,56 @@ def send(
     return message
 
 
+def parcel_path(folder: Path, text: str) -> Path:
+    """
+    Args:
+        folder: the one of the device
+        text: of a message of the kind parcel
+    """
+    return folder / "waiting" / f"{split_parcel(text)[0]}.parcel"
+
+
+def send_parcel(
+    device: Device, recipient: str, parcel: tuple[str, bytes], now: int, expiry: int
+) -> Message:
+    """
+    Args:
+        parcel: the text the recipient reads beside it, and its data, 64 MiB at most
+    """
+    text, data = parcel
+    whole = join_parcel(text, data)
+    write_whole(parcel_path(device.folder, whole), data)
+    return send(device, recipient, KIND, whole, now, expiry)
+
+
+def forget_parcels(folder: Path) -> None:
+    waiting = [path for path in (folder / "waiting").iterdir()]
+    needed = set()
+    for path in waiting:
+        if FILE_NAME.fullmatch(path.name):
+            message = decode(path.read_bytes())
+            if message.kind == KIND:
+                needed.add(parcel_path(folder, message.text))
+    for path in waiting:
+        if path.suffix == ".parcel" and path not in needed:
+            path.unlink()
+
+
+def hand_over(
+    device: Device, carrier: Carrier, message: Message, sealed: bytes
+) -> None:
+    """
+    Raises: CarrierDown when the carrier did not take all of it
+    """
+    recipient_key = device.role_list.roles[message.recipient].key
+    box = box_of(message.sender, message.recipient)
+    name = file_name(message, recipient_key)
+    if message.kind == KIND:
+        data = parcel_path(device.folder, message.text).read_bytes()
+        carrier.put(box, parcel_name(name), seal_parcel(data, recipient_key))
+    carrier.put(box, name, sealed)
+
+
 def deliver(device: Device, now: int) -> None:
     silent = set()
     waiting = (device.folder / "waiting").iterdir()
@@ -73,10 +131,11 @@ def deliver(device: Device, now: int) -> None:
             if (name, box) in silent:
                 continue
             try:
-                carrier.put(box, file_name(message, recipient.key), sealed)
+                hand_over(device, carrier, message, sealed)
             except CarrierDown as reason:
                 LOG.warning("the carrier %s took nothing for %s: %s", name, box, reason)
                 silent.add((name, box))
                 continue
             path.unlink()
             break
+    forget_parcels(device.folder)
