@@ -10,6 +10,10 @@ class Spoiled(Refused):
     pass
 
 
+class Unsigned(Spoiled):
+    pass
+
+
 class CarrierDown(Exception):
     pass
 

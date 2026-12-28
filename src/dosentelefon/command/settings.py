@@ -127,8 +127,8 @@ class WatchedCarrier:
     def found(self) -> None:
         self._carrier.found()
 
-    def clean(self, roles: set[str], now: int, tell: Callable) -> bool:
-        return self._carrier.clean(roles, now, tell)
+    def clean(self, now: int, tell: Callable) -> bool:
+        return self._carrier.clean(now, tell)
 
 
 @dataclass(frozen=True)

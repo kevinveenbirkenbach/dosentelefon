@@ -27,6 +27,7 @@ from dosentelefon.roles import Role, RoleList, key_name, sign_list
 
 DAY = 24 * 3600
 PAUSE = 10
+TURN = 60
 INVITED = "invited"
 TEXTS = ("role", "word", "host", "host_key", "owner_key", "carrier", "adds", "reads")
 SETTINGS = """role = {role}
@@ -99,6 +100,20 @@ def invited(device: Device, now: int) -> Iterator[tuple[str, str, int]]:
             path.unlink()
         else:
             yield path.name, facts["word"], facts["expiry"]
+
+
+def in_turn(device: Device) -> Iterator[tuple[str, str, int]]:
+    """
+    Returns:
+        what invited does, in a random order and for TURN seconds, so that no
+        guest always comes last behind others that stall
+    """
+    end, found = time.monotonic() + TURN, list(invited(device, seconds_now()))
+    for one in secrets.SystemRandom().sample(found, len(found)):
+        if time.monotonic() > end:
+            say("admit took too long; call it again for the other guests")
+            return
+        yield one
 
 
 def with_guest(role_list: RoleList, host: str, name: str, guest: Role) -> RoleList:
@@ -180,11 +195,12 @@ def take_in_all(
         others are not
     """
     carrier, troubles = device.carriers[carrier_name], set()
-    for name, word, expiry in list(invited(device, seconds_now())):
+    for name, word, expiry in in_turn(device):
         if name in device.role_list.roles:
             continue
+        asked = carrier.rested()
         try:
-            keys = answered(device, carrier, name, word)
+            keys = answered(device, asked, name, word)
             if len(keys) > 1:
                 (device.folder / INVITED / name).unlink()
                 say(f"several answered for {name}, so nobody joins; invite anew")
@@ -197,6 +213,8 @@ def take_in_all(
         except Refused as reason:
             say(f"{name} cannot join: {reason}")
             troubles.add(Code.REFUSED)
+        if asked.missed:
+            troubles.add(Code.CARRIER_DOWN)
     return device, troubles
 
 
@@ -213,7 +231,7 @@ def hand_list(
 
 
 def hand_lists(
-    device: Device, carrier: Carrier, owner_key: SigningKey
+    device: Device, carrier: WatchedCarrier, owner_key: SigningKey
 ) -> tuple[int, bool]:
     """
     Returns:
@@ -221,11 +239,11 @@ def hand_lists(
         answer
     """
     joined, down = 0, False
-    for name, _, _ in list(invited(device, seconds_now())):
+    for name, _, _ in in_turn(device):
         if name not in device.role_list.roles:
             continue
         try:
-            hand_list(device, carrier, name, owner_key)
+            hand_list(device, carrier.rested(), name, owner_key)
         except CarrierDown as reason:
             tell_down(name, reason)
             down = True
@@ -247,10 +265,8 @@ def admit(arguments: Namespace) -> Code:
             raise WrongUse(f"{arguments.key} is not the key of the owner of the list")
         own_role(device, seconds_now())
         device, troubles = take_in_all(device, carrier_name, owner_key)
-        rested = carrier.rested()
-        joined, down = hand_lists(device, rested, owner_key)
-    missed = carrier.missed or rested.missed
-    if down or missed or Code.CARRIER_DOWN in troubles:
+        joined, down = hand_lists(device, carrier, owner_key)
+    if down or Code.CARRIER_DOWN in troubles:
         return Code.CARRIER_DOWN
     if troubles:
         return Code.REFUSED
@@ -335,17 +351,8 @@ def join(arguments: Namespace) -> Code:
 
 
 def clean(arguments: Namespace) -> Code:
-    settings = load_settings(arguments.settings)
-    _, carrier = owned_postbox(settings)
-    with open_device(settings) as device:
-        now = seconds_now()
-        roles = {
-            name
-            for name, role in device.role_list.roles.items()
-            if role.expiry + DAY > now
-        }
-        roles |= {name for name, _, _ in invited(device, now)}
-        all_went = carrier.clean(
-            roles, now, lambda name, why: print(harmless(f"{name}: {why}"))
-        )
+    _, carrier = owned_postbox(load_settings(arguments.settings))
+    all_went = carrier.clean(
+        seconds_now(), lambda name, why: print(harmless(f"{name}: {why}"))
+    )
     return Code.DONE if all_went else Code.CARRIER_DOWN

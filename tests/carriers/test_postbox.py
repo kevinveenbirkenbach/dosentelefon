@@ -178,6 +178,27 @@ def test_what_nobody_on_the_list_signed_is_removed_by_the_owner_only(
     assert names_in(link_server) == []
 
 
+def test_the_newest_mail_with_a_newer_key_waits_for_the_new_list(
+    pair, link_server, now, monkeypatch
+):
+    owner, guest = pair
+    new_key = SigningKey.generate()
+    roles = owner.role_list.roles
+    entry = replace(roles["walle"], key=new_key.verify_key)
+    changed = replace(owner.role_list, roles=roles | {"walle": entry})
+    guest = replace(guest, key=new_key, role_list=changed)
+    sent = [
+        send(guest, "robots", "message", text, now, now + DAY)
+        for text in ("one", "two")
+    ]
+    deliver(guest, now)
+    assert read(owner, now)[0] == []
+    assert read(replace(owner, role_list=changed), now)[0] == sent
+    monkeypatch.setattr("dosentelefon.carrier.MOST_NAMES", 1)
+    assert read(owner, now)[0] == []
+    assert len(names_in(link_server)) == 1
+
+
 def shadow(server, ending):
     """
     Returns: the name of junk that claims to be an earlier upload of the only such file
@@ -222,7 +243,7 @@ def test_clean_goes_on_after_a_file_that_stays(ends, link_server, now):
         (link_server.root / name).touch()
     link_server.locked.update(locked)
     told = {}
-    assert not owner.clean(set(), now, told.__setitem__)
+    assert not owner.clean(now, told.__setitem__)
     assert names_in(link_server) == [*locked, MARKER]
     assert "423" in told["a.txt"]
 
@@ -238,7 +259,7 @@ def test_clean_stops_once_the_server_went_silent(ends, link_server, now, monkeyp
     monkeypatch.setattr(owner._reads, "delete", silent)
     told = {}
     with pytest.raises(CarrierDown):
-        owner.clean(set(), now, told.__setitem__)
+        owner.clean(now, told.__setitem__)
     assert len(told) == 2
 
 
@@ -257,7 +278,7 @@ def test_an_answer_that_refuses_is_not_silence(ends, link_server, now, monkeypat
 
     monkeypatch.setattr(owner._reads, "delete", answer)
     told = {}
-    assert not owner.clean(set(), now, told.__setitem__)
+    assert not owner.clean(now, told.__setitem__)
     assert len(told) == 6
 
 
@@ -270,8 +291,8 @@ def test_clean_ends_in_time_and_goes_on_the_next_time(
     with monkeypatch.context() as short:
         short.setattr("dosentelefon.carriers.postbox.PARCEL_SECONDS", -1)
         with pytest.raises(CarrierDown, match="too slow"):
-            owner.clean(set(), now, print)
-    assert owner.clean(set(), now, lambda *_: None)
+            owner.clean(now, print)
+    assert owner.clean(now, lambda *_: None)
     assert names_in(link_server) == [MARKER]
 
 
@@ -302,7 +323,7 @@ def test_a_folder_with_other_files_is_no_postbox_and_is_never_cleaned(
     owner = ends[0]
     (link_server.root / "photo.jpg").touch()
     with pytest.raises(Refused, match="no postbox"):
-        owner.clean(set(), now, print)
+        owner.clean(now, print)
     with pytest.raises(Refused, match="other files"):
         owner.found()
     assert names_in(link_server) == ["photo.jpg"]
@@ -315,10 +336,10 @@ def test_clean_removes_old_foreign_and_misnamed_files_only(ends, link_server, no
     kept = [
         f"{now - 13 * DAY}-robots-walle-{mark}.zip",
         f"{now}-walle-robots-{mark}.msg",
+        f"{now}-robots-unknown-{mark}.list",
     ]
     away = {
         f"{now - 14 * DAY}-robots-walle-{mark}.zip": "14 days",
-        f"{now}-robots-stranger-{mark}.msg": "a role that does not count",
         f"{now + DAY}-robots-walle-{mark}.msg": "future",
         "hello.txt": "its name",
         " blank & more ": "its name",
@@ -327,7 +348,7 @@ def test_clean_removes_old_foreign_and_misnamed_files_only(ends, link_server, no
     for name in (*kept, *away):
         (link_server.root / name).write_bytes(b"x")
     told = {}
-    assert owner.clean({"robots", "walle"}, now, told.__setitem__)
+    assert owner.clean(now, told.__setitem__)
     assert names_in(link_server) == sorted([*kept, MARKER])
     assert set(told) == set(away)
     assert all(reason in told[name] for name, reason in away.items())

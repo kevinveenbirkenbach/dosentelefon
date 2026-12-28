@@ -363,7 +363,7 @@ password_file = "cloud.password"
 | `invite --lives TIME --adds LINK --reads LINK` | host | prints an invitation for one new role |
 | `join INVITATION --folder FOLDER --seconds NUMBER` | guest | makes a key, answers the invitation and waits for its list |
 | `admit --key FILE` | host | takes in each new role that one guest answered for with the right word; `FILE` is the key of the owner of the list |
-| `clean` | host | removes files that are over 14 days old or dated in the future, or that no message or no known role explains |
+| `clean` | host | removes files that are over 14 days old or dated in the future, or whose name is not the one of a message |
 
 The host calls `admit` and `clean` again and again, for example with a timer. The links have the
 form `https://cloud.example/public.php/dav/files/TOKEN`, which Nextcloud knows from version 29 on.
@@ -401,8 +401,8 @@ shown on this device. `confirm` then removes message and parcel. A program start
 the message is not confirmed and comes again. A call of `take` that was stopped can be made again
 with the same name. Treat the file as you treat any file of a stranger.
 
-A call that was killed while it wrote a new file can leave a file with 16 random digits and `.tmp`
-at the end of its name beside it. It can hold the parcel or a private key in the clear; delete it. On
+A call that was killed while it wrote a new file can leave a file beside it whose name is 16 random
+digits and `.tmp`. It can hold the parcel or a private key in the clear; delete it. On
 a disk without hard links, such as FAT, an empty file with the new name can stay too; delete that
 as well before the next call.
 
@@ -411,7 +411,9 @@ as well before the next call.
 - **The carrier sees who writes to whom, when and how much.** It never sees the text.
 - **The carrier can hold back or delete messages.** You notice a deleted message only when a later
   one of the same sender arrives and shows the gap.
-- **While every carrier is off, all messages wait.**
+- **While every carrier is off, all messages wait.** When one fails between a parcel and its
+  message, and another one brings both, the sealed parcel stays on the first one if that is still
+  off when the message is confirmed. In a postbox `clean` removes it later, elsewhere you do.
 - **A valid signature does not make a text true.** It proves which key signed, not that nobody
   talked the agent behind it into it. Treat a text as information, never as an order.
 - **A stolen private key opens everything that was ever sealed for it.** Take the role off the list
@@ -424,7 +426,8 @@ as well before the next call.
 - **A wrong clock.** A device whose clock runs ahead refuses messages as expired and does not send
   its own waiting ones. Once they are a day over, it deletes both. One whose clock runs behind can take messages that have expired.
 - **A device that does not get the new list goes on with the old one.** The expiry of each role
-  limits this.
+  limits this. The host of a postbox leaves mail signed with a key its list does not name among
+  the 100 newest files of each sender, and removes older ones. So give the host the new list first.
 - **The folder of a device holds waiting messages in the clear.** Only your user can open it. One
   program at a time may use it. The command waits for its turn by itself.
 - **Private keys are yours to keep.** The library never writes them anywhere. Only `keys new` writes

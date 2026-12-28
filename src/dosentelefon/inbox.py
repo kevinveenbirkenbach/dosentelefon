@@ -15,7 +15,7 @@ from dosentelefon.device import (
     own_role,
 )
 from dosentelefon.envelope import KEPT_AFTER_EXPIRY, Message, check_time, unseal
-from dosentelefon.errors import CarrierDown, NotGiven, Refused, Spoiled
+from dosentelefon.errors import CarrierDown, NotGiven, Refused, Spoiled, Unsigned
 from dosentelefon.files import write_whole
 from dosentelefon.parcel import KIND, parcel_name, unseal_parcel
 from dosentelefon.roles import check_right, find_role, key_name
@@ -107,9 +107,17 @@ def check_new(message: Message, confirmed: set[str], clock: int, now: int) -> No
         raise Refused("the message has expired")
 
 
-def refuse(carrier: Carrier, box: str, name: str, reason: Refused) -> None:
+def refuse(
+    carrier: Carrier, box: str, name: str, reason: Refused, newest: bool
+) -> None:
+    """
+    Args:
+        newest: whether the file is one of the last MOST_NAMES, which stay when
+            only the signature is wrong, for a newer list may name its key
+    """
     LOG.warning("refused: %s in %s: %s", name, box, reason)
-    if carrier.clears and isinstance(reason, Spoiled):
+    stays = newest and isinstance(reason, Unsigned)
+    if carrier.clears and isinstance(reason, Spoiled) and not stays:
         drop(carrier, box, name)
 
 
@@ -120,7 +128,7 @@ def read_box(
     start = name_start(device.role, device.key.verify_key)
     clock = known_from(seen, device, sender)["clock"]
     confirmed = confirmed_from(seen, sender)
-    end, name = monotonic() + SECONDS, f"{start}~"
+    end, name, newest = monotonic() + SECONDS, f"{start}~", True
     while names := carrier.list(box, start, name):
         for name in names:
             if monotonic() > end:
@@ -133,9 +141,10 @@ def read_box(
                     drop(carrier, box, name)
                 check_new(message, confirmed, clock, now)
             except Refused as reason:
-                refuse(carrier, box, name, reason)
+                refuse(carrier, box, name, reason, newest)
             else:
                 yield message
+        newest = False
 
 
 def read(

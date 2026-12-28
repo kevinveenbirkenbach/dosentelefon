@@ -1,7 +1,7 @@
 import re
 import secrets
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from hashlib import sha256
@@ -204,20 +204,19 @@ class PostboxCarrier:
         mark = Call("PUT", MARKER, b"", {})
         demand((200, 201, 204), self._adds.ask(mark, MOST_BYTES))
 
-    def clean(self, roles: Iterable[str], now: int, tell: Callable) -> bool:
+    def clean(self, now: int, tell: Callable) -> bool:
         """
         Args:
-            roles: those that may write or be written to now
             tell: gets the name of each file that has to go and what became of it
         Returns:
             whether all of them went
         """
-        roles, names, stay, silent = set(roles), self._names(), 0, 0
+        names, stay, silent = self._names(), 0, 0
         if MARKER not in names:
             raise Refused("this folder is no postbox; invite makes it one")
         end = time.monotonic() + PARCEL_SECONDS
         for name in secrets.SystemRandom().sample([*names - {MARKER}], len(names) - 1):
-            reason = why_away(flat_of(name), roles, now)
+            reason = why_away(flat_of(name), now)
             if reason:
                 if time.monotonic() > end:
                     raise CarrierDown("it is too slow; clean again for the rest")
@@ -235,14 +234,12 @@ class PostboxCarrier:
         return stay == 0
 
 
-def why_away(flat: Flat | None, roles: set[str], now: int) -> str:
+def why_away(flat: Flat | None, now: int) -> str:
     """
     Returns: why the owner removes a file, or nothing
     """
     if flat is None:
         return "its name is not one of a message"
-    if not {flat.sender, flat.recipient} <= roles:
-        return "it names a role that does not count"
     if int(flat.time) > now + CLOCK_SKEW:
         return "its time lies in the future"
     return "it is over 14 days old" if int(flat.time) + KEPT <= now else ""

@@ -4,7 +4,7 @@ import shutil
 import sys
 import time
 from argparse import Namespace
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from dosentelefon import inbox, outbox
@@ -115,7 +115,9 @@ def remember(device: Device, messages: list[Message], now: int) -> None:
     for message in messages:
         facts = asdict(message)
         del facts["text"]
-        shown.setdefault(mark_of(device, message.sender, message.id), {}).update(facts)
+        mark = mark_of(device, message.sender, message.id)
+        if shown.get(mark) != facts | {TAKEN: True}:
+            shown[mark] = facts
     kept = {
         mark: facts
         for mark, facts in shown.items()
@@ -206,18 +208,28 @@ def without_text(facts: dict) -> Message:
     return Message(**known, text="")
 
 
-def take_as_done(settings: Settings, sender: str, id: str) -> None:
+def facts_of(device: Device, message: Message) -> dict:
+    """
+    Raises: Refused when another message was shown under this id since
+    """
+    facts = shown_facts(device, message.sender, message.id)
+    if without_text(facts) != replace(message, text=""):
+        raise Refused(f"{message.sender} used the id {message.id} again")
+    return facts
+
+
+def take_as_done(settings: Settings, message: Message) -> None:
     with open_device(settings) as device:
-        message = without_text(shown_facts(device, sender, id))
+        facts_of(device, message)
         inbox.confirm(device, message, seconds_now())
 
 
-def was_taken(settings: Settings, sender: str, id: str) -> bool:
+def was_taken(settings: Settings, message: Message) -> bool:
     """
     Returns: whether the parcel of the message was saved here
     """
     with open_device(settings) as device:
-        return TAKEN in shown_facts(device, sender, id)
+        return TAKEN in facts_of(device, message)
 
 
 def note_taken(device: Device, sender: str, id: str) -> None:
@@ -231,12 +243,9 @@ def save(path: Path, data: bytes) -> None:
     """
     Raises: FileExistsError for a file that holds anything but this data
     """
-    try:
+    same_size = path.is_file() and path.stat().st_size == len(data)
+    if not same_size or path.read_bytes() != data:
         write_new(path, data)
-    except FileExistsError:
-        same_size = path.is_file() and path.stat().st_size == len(data)
-        if not same_size or path.read_bytes() != data:
-            raise
 
 
 def take(arguments: Namespace) -> Code:
@@ -253,5 +262,7 @@ def take(arguments: Namespace) -> Code:
 
 
 def confirm(arguments: Namespace) -> Code:
-    take_as_done(load_settings(arguments.settings), arguments.sender, arguments.id)
+    with open_device(load_settings(arguments.settings)) as device:
+        facts = shown_facts(device, arguments.sender, arguments.id)
+        inbox.confirm(device, without_text(facts), seconds_now())
     return Code.DONE

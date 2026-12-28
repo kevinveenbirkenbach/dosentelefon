@@ -61,6 +61,12 @@ def test_a_file_that_was_not_written_whole_does_not_stay(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == []
 
 
+def test_a_name_may_be_as_long_as_the_disk_allows(tmp_path):
+    path = tmp_path / ("n" * 255)
+    write_new(path, b"the work")
+    assert list(tmp_path.iterdir()) == [path]
+
+
 def test_a_disk_without_links_gets_new_files_too(tmp_path, monkeypatch):
     def without(*_):
         raise PermissionError(EPERM, "no links here")

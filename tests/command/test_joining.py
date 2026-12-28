@@ -1,6 +1,9 @@
 import json
 from types import SimpleNamespace
 
+import pytest
+
+from dosentelefon.carriers.postbox import PostboxCarrier
 from dosentelefon.command import joining
 from dosentelefon.command.settings import WatchedCarrier
 from dosentelefon.errors import CarrierDown, Refused
@@ -135,6 +138,38 @@ def test_an_answer_that_stalls_keeps_no_list_from_another_guest(
     assert capsys.readouterr().out.count(" joined") == 1
     link_server.broken.clear()
     assert finish(host.join(first, "one", 1)).code == 0
+
+
+@pytest.mark.parametrize("step", ["search", "put"])
+def test_a_guest_that_stalls_the_server_keeps_no_other_one_waiting(
+    host, monkeypatch, capsys, step
+):
+    for name in ("one", "two"):
+        path, _ = host.invite(f"{name}.json")
+        assert finish(host.join(path, name, 1)).code == 3
+    real, turns = getattr(PostboxCarrier, step), []
+
+    def stalls_once(*words):
+        turns.append(words)
+        if len(turns) == 1:
+            raise CarrierDown("no answer")
+        return real(*words)
+
+    monkeypatch.setattr("dosentelefon.command.settings.PATIENCE", 0)
+    monkeypatch.setattr(PostboxCarrier, step, stalls_once)
+    asked = SimpleNamespace(settings=host.settings, key=host.owner)
+    assert joining.admit(asked) == 5
+    assert capsys.readouterr().out.count(" joined") == 1
+
+
+def test_admit_ends_in_time_and_goes_on_the_next_time(host, monkeypatch):
+    path, _ = host.invite("one.json")
+    assert finish(host.join(path, "one", 1)).code == 3
+    asked = SimpleNamespace(settings=host.settings, key=host.owner)
+    with monkeypatch.context() as short:
+        short.setattr(joining, "TURN", -1)
+        assert joining.admit(asked) == 4
+    assert joining.admit(asked) == 0
 
 
 def test_a_postbox_that_stalled_once_is_asked_again(monkeypatch):

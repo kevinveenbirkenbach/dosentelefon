@@ -7,6 +7,7 @@ import time
 from argparse import ArgumentTypeError, Namespace
 from collections import defaultdict
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -89,6 +90,24 @@ def test_a_program_takes_the_parcel_of_its_message(home, diary, tmp_path, monkey
     assert handle_with(home, 60, "_take.py").code == 4
 
 
+def test_a_parcel_that_expires_in_the_hand_is_not_called_done(
+    home, tmp_path, monkeypatch, capsys
+):
+    work = tmp_path / "work.zip"
+    work.write_bytes(b"the work")
+    words = ("--kind", "parcel", "--lives", "1d", "--parcel", work)
+    home.run("anna", "send", "ben", *words, text="done")
+    home.run("anna", "deliver")
+    settings = load_settings(home.folder / "ben.toml")
+    [message] = post.look(settings).messages
+    monkeypatch.setattr(command_handle, "run_program", lambda *_: "")
+    monkeypatch.setattr(command_handle, "seconds_now", lambda: message.expiry)
+    assert Handler(settings, "true", 60)._hand_over(message)
+    told = capsys.readouterr().err
+    assert "its parcel was not taken" in told
+    assert "is done" not in told
+
+
 def stopped(*_):
     raise KeyboardInterrupt
 
@@ -115,7 +134,9 @@ def test_an_old_parcel_is_taken_and_a_carrier_that_is_down_is_named(
         post.take(asked)
     monkeypatch.undo()
     assert saved.read_bytes() == b"the work"
-    assert post.take(asked) == 0
+    with monkeypatch.context() as full:
+        full.setattr(post, "write_new", stopped)
+        assert post.take(asked) == 0
     saved.write_bytes(b"own work")
     with pytest.raises(FileExistsError):
         post.take(asked)
@@ -159,6 +180,33 @@ def test_a_message_that_another_call_confirms_meanwhile_is_not_given(home, diary
     assert home.run("ben", "confirm", "anna", second).code == 0
     assert finish(process).code == 0
     assert texts_in(diary) == ["sleep"]
+
+
+def test_an_id_used_again_takes_no_other_message_away(home):
+    send_all(home, "one")
+    settings = load_settings(home.folder / "ben.toml")
+    [message] = post.look(settings).messages
+    other = replace(message, number=message.number + 1, kind="parcel")
+    with pytest.raises(Refused, match="again"):
+        post.take_as_done(settings, other)
+    with pytest.raises(Refused, match="again"):
+        post.was_taken(settings, other)
+    post.take_as_done(settings, message)
+    assert home.read("ben") == []
+
+
+def test_a_parcel_counts_as_taken_for_its_own_message_only(home):
+    send_all(home, "one")
+    settings = load_settings(home.folder / "ben.toml")
+    [message] = post.look(settings).messages
+    other, now = replace(message, number=message.number + 1), post.seconds_now()
+    with post.open_device(settings) as device:
+        post.note_taken(device, message.sender, message.id)
+        post.remember(device, [message], now)
+    assert post.was_taken(settings, message)
+    with post.open_device(settings) as device:
+        post.remember(device, [other], now)
+    assert not post.was_taken(settings, other)
 
 
 def test_a_message_whose_sender_loses_the_right_meanwhile_is_not_given(home, diary):

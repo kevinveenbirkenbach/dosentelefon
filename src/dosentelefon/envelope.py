@@ -5,7 +5,7 @@ from nacl.exceptions import CryptoError
 from nacl.public import SealedBox
 from nacl.signing import SigningKey, VerifyKey
 
-from dosentelefon.errors import Refused, Spoiled
+from dosentelefon.errors import Refused, Spoiled, Unsigned
 from dosentelefon.parcel import KIND, split_parcel
 
 VERSION = 1
@@ -159,7 +159,7 @@ def unseal(sealed: bytes, sender_key: VerifyKey, recipient_key: SigningKey) -> M
     try:
         data = sender_key.verify(signed)
     except CryptoError:
-        raise Spoiled("the signature is not the one of the sender") from None
+        raise Unsigned("the signature is not the one of the sender") from None
     start = signed_start(recipient_key.verify_key)
     if not data.startswith(start):
         raise Spoiled(

@@ -21,7 +21,7 @@ def write_by(
         mode: the rights the file is made with, less those the umask takes away
         publish: gives the finished file, its first argument, the name path
     """
-    unfinished = path.with_name(f"{path.name}.{secrets.token_hex(8)}.tmp")
+    unfinished = path.with_name(f"{secrets.token_hex(8)}.tmp")
     try:
         number = os.open(unfinished, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
         with open(number, "wb") as file:
