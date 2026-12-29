@@ -45,8 +45,8 @@ def encode_list(role_list: RoleList) -> bytes:
     return PURPOSE + json.dumps(body, sort_keys=True, indent=1).encode()
 
 
-def sign_list(role_list: RoleList, operator_key: SigningKey) -> bytes:
-    return bytes(operator_key.sign(encode_list(role_list)))
+def sign_list(role_list: RoleList, owner_key: SigningKey) -> bytes:
+    return bytes(owner_key.sign(encode_list(role_list)))
 
 
 def decode_list(data: bytes) -> RoleList:
@@ -79,15 +79,13 @@ def decode_list(data: bytes) -> RoleList:
     return role_list
 
 
-def open_list(signed: bytes, operator_key: VerifyKey) -> RoleList:
+def open_list(signed: bytes, owner_key: VerifyKey) -> RoleList:
     if len(signed) > MOST_BYTES:
         raise Refused("the list is over 64 KiB")
     try:
-        data = operator_key.verify(signed)
+        data = owner_key.verify(signed)
     except CryptoError:
-        raise Refused(
-            "the signature of the list is not the one of the operator"
-        ) from None
+        raise Refused("the signature of the list is not the one of the owner") from None
     role_list = decode_list(data)
     if not all(ROLE_NAME.fullmatch(name) for name in role_list.roles):
         raise Refused("the list has a name that is no role name")

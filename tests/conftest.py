@@ -14,7 +14,7 @@ from tests.samples import DAY, NOW
 
 
 @pytest.fixture
-def operator():
+def owner():
     return SigningKey.generate()
 
 
@@ -49,10 +49,10 @@ def message():
 
 
 @pytest.fixture
-def devices(tmp_path, keys, role_list, operator):
-    signed = sign_list(role_list, operator)
+def devices(tmp_path, keys, role_list, owner):
+    signed = sign_list(role_list, owner)
     for name in keys:
-        set_up(tmp_path / name, signed, operator.verify_key)
+        set_up(tmp_path / name, signed, owner.verify_key)
     return {
         name: Device(tmp_path / name, name, key, role_list, {})
         for name, key in keys.items()

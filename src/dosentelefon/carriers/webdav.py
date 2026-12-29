@@ -1,6 +1,7 @@
 import re
 from base64 import b64encode
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from html import unescape
 from http.client import (
@@ -10,7 +11,7 @@ from http.client import (
     HTTPSConnection,
     LineTooLong,
 )
-from socket import SHUT_RDWR
+from socket import SHUT_RDWR, socket
 from threading import Timer
 from time import monotonic
 from types import SimpleNamespace
@@ -35,6 +36,8 @@ WHOLE = {"GET": (200,), "PROPFIND": (207,)}
 OWN = {"X-Requested-With": "XMLHttpRequest"}
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
 WANTED = re.compile(rb"(?:content-length|transfer-encoding):", re.IGNORECASE)
+EARLY = re.compile(rb"HTTP/1\.[01] 1(?!01)[0-9]{2}[ \r\n]")
+READ_ON = b"HTTP/1.1 100 Continue\r\n"
 HREF = re.compile(rb"<(?:[\w.-]+:)?href(?:\s[^<>]*)?>([^<]*)<")
 
 
@@ -76,11 +79,30 @@ def check_whole(answer: HTTPResponse, call: Call) -> None:
         raise CarrierDown("the answer was cut off")
 
 
+def cut(connection: socket) -> None:
+    """
+    Args:
+        connection: one that may have ended already
+    """
+    with suppress(OSError):
+        connection.shutdown(SHUT_RDWR)
+
+
 def demand(good: tuple[int, ...], answer: tuple[int, bytes]) -> bytes:
     status, data = answer
     if status not in good:
         raise CarrierDown(f"the server answered {status}")
     return data
+
+
+def read_over(status: bytes) -> bytes:
+    """
+    Args:
+        status: the first line of an answer
+    Returns:
+        the same, or the one Python reads over for an answer that is not the last
+    """
+    return READ_ON if EARLY.match(status) else status
 
 
 class ShortHead(HTTPResponse):
@@ -97,7 +119,10 @@ class ShortHead(HTTPResponse):
                 text = line.removesuffix(b"\n").removesuffix(b"\r")
                 if b"\r" in text or not (line or is_status):
                     raise HTTPException("the head has a stray end")
-                if is_status or not text or WANTED.match(text):
+                if is_status:
+                    is_status = not text
+                    return read_over(line)
+                if not text or WANTED.match(text):
                     is_status = not text
                     return line
 
@@ -144,11 +169,8 @@ class WebdavCarrier:
         large = most != MOST_LISTING and max(len(call.body), most) > MOST_BYTES
         try:
             connection.connect()
-            limit = Timer(
-                PARCEL_SECONDS if large else SECONDS,
-                connection.sock.shutdown,
-                [SHUT_RDWR],
-            )
+            seconds = PARCEL_SECONDS if large else SECONDS
+            limit = Timer(seconds, cut, [connection.sock])
             end = monotonic() + limit.interval
             limit.start()
             try:
