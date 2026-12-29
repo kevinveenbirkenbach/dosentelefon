@@ -174,3 +174,56 @@ def test_of_two_messages_with_one_id_the_newer_comes_and_the_other_is_told(
     sealed = seal(same, walle.key, robots.key.verify_key)
     carriers["first"].files[BOX, name] = sealed
     assert scan(robots, NOW) == Scan([new], {"walle": [(old.number, old.number)]}, {})
+
+
+def test_copies_of_an_old_message_leave_numbers_behind_the_limit_unread(
+    walle, robots, carriers, monkeypatch
+):
+    one, two, three = (write(walle, "robots", TEXT, NOW) for _ in range(3))
+    files = carriers["first"].files
+    files[BOX, junk_name(robots, 901)] = files[
+        BOX, file_name(three, robots.key.verify_key)
+    ]
+    files[BOX, junk_name(robots, 900)] = files[
+        BOX, file_name(one, robots.key.verify_key)
+    ]
+    monkeypatch.setattr(inbox, "MOST_TEXT", 2 * len(TEXT) - 1)
+    assert scan(robots, NOW) == Scan(
+        [one, three], {}, {"walle": [(two.number, two.number)]}
+    )
+    assert read(robots, NOW) == ([one, three], {"walle": [(two.number, two.number)]})
+
+
+def test_copy_at_a_higher_file_name_splits_missing_and_unread_by_position(
+    walle, robots, carriers, monkeypatch
+):
+    sent = [write(walle, "robots", TEXT, NOW) for _ in range(5)]
+    files = carriers["first"].files
+    prefix = file_name(sent[1], robots.key.verify_key).rsplit("-", 1)[0]
+    del files[BOX, file_name(sent[3], robots.key.verify_key)]
+    files[BOX, f"{prefix}-{'z' * 32}"] = files[
+        BOX, file_name(sent[0], robots.key.verify_key)
+    ]
+    monkeypatch.setattr(inbox, "MOST_TEXT", 3 * len(TEXT) - 1)
+    found = scan(robots, NOW)
+    assert (found.gaps, found.unread) == ({"walle": [(4, 4)]}, {"walle": [(2, 2)]})
+
+    del files[BOX, f"{prefix}-{'z' * 32}"]
+    del files[BOX, file_name(sent[1], robots.key.verify_key)]
+    files[BOX, f"{prefix}-"] = files[BOX, file_name(sent[0], robots.key.verify_key)]
+    found = scan(robots, NOW)
+    assert (found.gaps, found.unread) == ({"walle": [(2, 2), (4, 4)]}, {})
+
+
+def test_copy_above_all_numbered_file_names_leaves_every_gap_unread(
+    walle, robots, carriers, monkeypatch
+):
+    one, two, three = (write(walle, "robots", TEXT, NOW) for _ in range(3))
+    files = carriers["first"].files
+    start = file_name(one, robots.key.verify_key).rsplit("-", 2)[0]
+    files[BOX, f"{start}-zzz2"] = files[BOX, file_name(three, robots.key.verify_key)]
+    files[BOX, f"{start}-zzz1"] = files[BOX, file_name(one, robots.key.verify_key)]
+    monkeypatch.setattr(inbox, "MOST_TEXT", 2 * len(TEXT) - 1)
+    assert scan(robots, NOW) == Scan(
+        [one, three], {}, {"walle": [(two.number, two.number)]}
+    )

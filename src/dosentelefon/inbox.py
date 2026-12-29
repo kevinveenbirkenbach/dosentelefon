@@ -14,7 +14,13 @@ from dosentelefon.device import (
     name_start,
     own_role,
 )
-from dosentelefon.envelope import KEPT_AFTER_EXPIRY, Message, check_time, unseal
+from dosentelefon.envelope import (
+    KEPT_AFTER_EXPIRY,
+    MOST_NUMBER,
+    Message,
+    check_time,
+    unseal,
+)
 from dosentelefon.errors import CarrierDown, NotGiven, Refused, Spoiled, Unsigned
 from dosentelefon.files import write_whole
 from dosentelefon.parcel import KIND, parcel_name, unseal_parcel
@@ -152,7 +158,7 @@ def refuse(
 
 def read_box(
     device: Device, carrier: Carrier, sender: str, seen: dict, now: int
-) -> Iterator[Message]:
+) -> Iterator[tuple[str, Message]]:
     box = box_of(sender, device.role)
     start = name_start(device.role, device.key.verify_key)
     clock = known_from(seen, device, sender)["clock"]
@@ -172,25 +178,48 @@ def read_box(
             except Refused as reason:
                 refuse(carrier, box, name, reason, newest)
             else:
-                yield message
+                yield name, message
         newest = False
 
 
-def keep_newest(found: dict, sender: str, messages: Iterator[Message]) -> int:
+def keep_newest(
+    found: dict, sender: str, messages: Iterator[tuple[str, Message]]
+) -> str:
     """
     Args:
         found: takes the messages of up to MOST_TEXT, a copy counts like any other
-        messages: those of one carrier, the newest first
+        messages: file name and message of one carrier, the newest name first
     Returns:
-        the number at which the limit was passed, 0 when all were taken
+        the file name at which the limit was passed, empty when all were taken
     """
     size = 0
-    for message in messages:
+    for name, message in messages:
         found.setdefault((sender, message.id), message)
         size += len(message.text)
         if size > MOST_TEXT:
-            return message.number
-    return 0
+            return name
+    return ""
+
+
+def unread_boundary(start: str, stop_name: str) -> int:
+    """
+    Args:
+        start: prefix of every canonical file name for this recipient
+        stop_name: the file name at which a carrier stopped, empty when all were read
+    Returns:
+        the first number whose canonical file names all sort after stop_name,
+        or 0 when all files were read
+    """
+    if not stop_name:
+        return 0
+    low, high = 1, MOST_NUMBER + 1
+    while low < high:
+        mid = (low + high) // 2
+        if f"{start}{mid:016d}-" >= stop_name:
+            high = mid
+        else:
+            low = mid + 1
+    return low
 
 
 def collect(
@@ -201,6 +230,7 @@ def collect(
         number from which on every carrier was read
     """
     me = own_role(device, now)
+    start = name_start(device.role, device.key.verify_key)
     seen = json.loads((device.folder / "seen").read_bytes())
     known_of = {
         name: known_from(seen, device, name)
@@ -212,8 +242,8 @@ def collect(
         for sender in known_of:
             try:
                 box = read_box(device, carrier, sender, seen, now)
-                begin = keep_newest(found, sender, box)
-                begins[sender] = max(begins[sender], begin)
+                stop_name = keep_newest(found, sender, box)
+                begins[sender] = max(begins[sender], unread_boundary(start, stop_name))
             except CarrierDown as reason:
                 LOG.warning(
                     "the carrier %s stopped at %s: %s", carrier_name, sender, reason
