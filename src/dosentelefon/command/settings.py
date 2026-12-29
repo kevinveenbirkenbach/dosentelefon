@@ -62,8 +62,8 @@ class WatchedCarrier:
     Args:
         carrier: the one that does the work; what became of it is kept in taken, the
             count of files it took, in down, whether it once took none, in missed,
-            whether it did not give a file, and in unread, the boxes whose list was
-            not read to its end; one that stalls is not asked again
+            whether it did not give a file since the look began, and in unread, the
+            boxes whose list was not read to its end; one that stalls is not asked again
     """
 
     def __init__(self, carrier: Carrier) -> None:
@@ -71,15 +71,26 @@ class WatchedCarrier:
         self._stalled = False
         self.taken = 0
         self.down = False
+        self.clears = carrier.clears
+        self.removes = carrier.removes
+        self.begin_look()
+
+    def begin_look(self) -> None:
         self.missed = False
         self.unread = set()
-        self.clears = carrier.clears
 
     def rested(self) -> "WatchedCarrier":
         """
         Returns: the same carrier, which is asked again although it stalled
         """
         return WatchedCarrier(self._carrier)
+
+    def until(self, end: float) -> "WatchedCarrier":
+        """
+        Args:
+            end: by time.monotonic, when also a call that is under way ends
+        """
+        return WatchedCarrier(self._carrier.until(end))
 
     def _ask(self, call: Callable, *words: Any) -> Any:
         if self._stalled:

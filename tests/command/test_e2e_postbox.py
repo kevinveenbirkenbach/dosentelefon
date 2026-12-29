@@ -3,8 +3,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.carriers._host import admit_when_asked
 from tests.command._home import SCRIPT, call, finish
-from tests.command._host import admit_when_asked
 
 PROGRAMS = Path(__file__).with_name("programs")
 WORKER, TAKER = PROGRAMS / "_work.py", PROGRAMS / "_take.py"

@@ -6,10 +6,9 @@ from pathlib import Path
 from typing import Any
 
 from dosentelefon.carrier import last_names
-from dosentelefon.envelope import MOST_BYTES
+from dosentelefon.envelope import MOST_BYTES, most_in
 from dosentelefon.errors import CarrierDown, NotGiven, Refused, Spoiled
 from dosentelefon.files import write_as
-from dosentelefon.parcel import MOST_SEALED
 
 
 def open_in_place(path: str, flags: int) -> int:
@@ -18,6 +17,7 @@ def open_in_place(path: str, flags: int) -> int:
 
 class FolderCarrier:
     clears = False
+    removes = True
 
     def __init__(self, folder: Path) -> None:
         self.folder = folder
@@ -40,16 +40,17 @@ class FolderCarrier:
             ) from None
 
     def fetch(self, box: str, name: str) -> bytes:
-        data = self._read(box, name, MOST_BYTES)
-        if len(data) > MOST_BYTES:
-            raise Spoiled("the file is over 64 KiB")
-        return data
+        return self._take(box, name, MOST_BYTES)
 
     def search(self, box: str, name: str, opens: Callable[[bytes], Any]) -> Any:
-        data = self._read(box, name, MOST_SEALED)
-        if len(data) > MOST_SEALED:
-            raise Spoiled("the parcel is over 64 MiB")
-        return opens(data)
+        return opens(self._take(box, name, most_in(name)))
+
+    def _take(self, box: str, name: str, most: int) -> bytes:
+        data = self._read(box, name, most)
+        if len(data) > most:
+            size = "64 KiB" if most == MOST_BYTES else "64 MiB"
+            raise Spoiled(f"the file is over {size}")
+        return data
 
     def _read(self, box: str, name: str, most: int) -> bytes:
         """

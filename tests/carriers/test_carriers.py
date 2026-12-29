@@ -4,9 +4,10 @@ import pytest
 
 from dosentelefon.carrier import MOST_NAMES
 from dosentelefon.envelope import MOST_BYTES
-from dosentelefon.errors import CarrierDown, Refused
+from dosentelefon.errors import CarrierDown, Refused, Spoiled
 from dosentelefon.inbox import confirm, read
 from dosentelefon.outbox import deliver, send
+from dosentelefon.parcel import START
 from tests.samples import NOW
 
 BOX = "robots-walle"
@@ -58,6 +59,15 @@ def test_a_file_over_the_limit_is_not_handed_back(place):
     assert len(place.carrier.fetch(BOX, "robots-1")) == MOST_BYTES
     with pytest.raises(Refused, match="64 KiB"):
         place.carrier.fetch(BOX, "robots-2")
+
+
+def test_only_a_parcel_may_be_as_large_as_one(place):
+    data = b"x" * (MOST_BYTES + 1)
+    for name in ("robots-1", f"{START}robots-1"):
+        (place.root / BOX / name).write_bytes(data)
+    assert place.carrier.search(BOX, f"{START}robots-1", bytes) == data
+    with pytest.raises(Spoiled, match="64 KiB"):
+        place.carrier.search(BOX, "robots-1", bytes)
 
 
 def test_a_missing_file_is_refused(place):

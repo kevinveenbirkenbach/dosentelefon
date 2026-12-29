@@ -2,7 +2,9 @@ import re
 from base64 import b64encode
 from collections.abc import Callable
 from contextlib import suppress
+from copy import copy
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from html import unescape
 from http.client import (
     HTTPConnection,
@@ -11,8 +13,9 @@ from http.client import (
     HTTPSConnection,
     LineTooLong,
 )
+from math import inf
 from socket import SHUT_RDWR, socket
-from threading import Timer
+from threading import Thread, Timer
 from time import monotonic
 from types import SimpleNamespace
 from typing import Any
@@ -20,9 +23,8 @@ from urllib.parse import unquote, urlsplit
 from xml.etree import ElementTree
 
 from dosentelefon.carrier import last_names
-from dosentelefon.envelope import MOST_BYTES
+from dosentelefon.envelope import MOST_BYTES, most_in
 from dosentelefon.errors import CarrierDown, NotGiven, Refused, Spoiled
-from dosentelefon.parcel import MOST_SEALED
 
 SECONDS = 30
 PARCEL_SECONDS = 900
@@ -35,7 +37,7 @@ GONE = (200, 204, 404)
 WHOLE = {"GET": (200,), "PROPFIND": (207,)}
 OWN = {"X-Requested-With": "XMLHttpRequest"}
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
-WANTED = re.compile(rb"(?:content-length|transfer-encoding):", re.IGNORECASE)
+WANTED = re.compile(rb"(?:content-length|transfer-encoding|date):", re.IGNORECASE)
 EARLY = re.compile(rb"HTTP/1\.[01] 1(?!01)[0-9]{2}[ \r\n]")
 READ_ON = b"HTTP/1.1 100 Continue\r\n"
 HREF = re.compile(rb"<(?:[\w.-]+:)?href(?:\s[^<>]*)?>([^<]*)<")
@@ -79,13 +81,54 @@ def check_whole(answer: HTTPResponse, call: Call) -> None:
         raise CarrierDown("the answer was cut off")
 
 
+def time_in(answer: HTTPResponse) -> int | None:
+    """
+    Returns: the seconds since 1970 that the answer names, None when it names no time
+    """
+    date = answer.headers.get("Date", "")
+    if not date.endswith(" GMT"):
+        return None
+    try:
+        return int(parsedate_to_datetime(date).timestamp())
+    except (OverflowError, ValueError):
+        return None
+
+
 def cut(connection: socket) -> None:
     """
     Args:
-        connection: one that may have ended already
+        connection: one that may have ended already; one with TLS keeps it, so
+            nothing another thread sends meanwhile goes out in the clear
     """
     with suppress(OSError):
-        connection.shutdown(SHUT_RDWR)
+        socket.shutdown(connection, SHUT_RDWR)
+
+
+def connect(connection: HTTPConnection, seconds: float) -> None:
+    """
+    Args:
+        seconds: how long the lookup of the name, all addresses and the handshake may
+            take together, inf for no such limit; a thread that is late stays behind,
+            for nothing can cut a lookup
+    """
+    if seconds == inf:
+        connection.connect()
+        return
+    troubles = []
+
+    def run() -> None:
+        try:
+            connection.connect()
+        except (HTTPException, OSError, ValueError) as error:
+            troubles.append(error)
+
+    worker = Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    if worker.is_alive():
+        raise CarrierDown("it is too slow")
+    if troubles:
+        raise troubles[0]
 
 
 def demand(good: tuple[int, ...], answer: tuple[int, bytes]) -> bytes:
@@ -135,7 +178,14 @@ class ShortHead(HTTPResponse):
 
 
 class WebdavCarrier:
+    """
+    Args:
+        clock: the time the server named in its last answer, None when it named none
+    """
+
     clears = False
+    removes = True
+    clock: int | None = None
 
     def __init__(self, address: str, user: str, password: str) -> None:
         """
@@ -156,7 +206,23 @@ class WebdavCarrier:
         if not usable:
             raise ValueError("the port of the address must be a number up to 65535")
         self._parts = parts
+        self._end = inf
         self._login = "Basic " + b64encode(f"{user}:{password}".encode()).decode()
+
+    def until(self, end: float) -> "WebdavCarrier":
+        """
+        Args:
+            end: by time.monotonic, when also a call that is under way ends
+        """
+        limited = copy(self)
+        limited._end = end
+        return limited
+
+    def _left(self) -> float:
+        left = self._end - monotonic()
+        if left <= 0:
+            raise CarrierDown("its time is over")
+        return left
 
     def ask(self, call: Call, most: int) -> tuple[int, bytes]:
         """
@@ -168,13 +234,14 @@ class WebdavCarrier:
         connection.response_class = ShortHead
         large = most != MOST_LISTING and max(len(call.body), most) > MOST_BYTES
         try:
-            connection.connect()
+            connect(connection, self._left())
             seconds = PARCEL_SECONDS if large else SECONDS
-            limit = Timer(seconds, cut, [connection.sock])
+            limit = Timer(min(seconds, self._left()), cut, [connection.sock])
             end = monotonic() + limit.interval
             limit.start()
             try:
                 answer = self._answer(connection, call)
+                self.clock = time_in(answer)
                 data = read_most(answer, most)
             finally:
                 limit.cancel()
@@ -240,7 +307,7 @@ class WebdavCarrier:
         return self.take(f"{box}/{name}", MOST_BYTES)
 
     def search(self, box: str, name: str, opens: Callable[[bytes], Any]) -> Any:
-        return opens(self.take(f"{box}/{name}", MOST_SEALED))
+        return opens(self.take(f"{box}/{name}", most_in(name)))
 
     def take(self, place: str, most: int) -> bytes:
         status, data = self.ask(Call("GET", place, b"", {}), most)

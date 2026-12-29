@@ -5,10 +5,11 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from hashlib import sha256
+from math import inf
 from typing import Any
 from urllib.parse import quote
 
-from dosentelefon.carrier import last_names
+from dosentelefon.carrier import MOST_NAMES, last_names
 from dosentelefon.carriers.joining import JOIN, LIST
 from dosentelefon.carriers.webdav import (
     GONE,
@@ -20,9 +21,17 @@ from dosentelefon.carriers.webdav import (
     WebdavCarrier,
     demand,
 )
-from dosentelefon.envelope import CLOCK_SKEW, MOST_BYTES
-from dosentelefon.errors import CarrierDown, NotGiven, Refused, Spoiled, TooMany
-from dosentelefon.parcel import MOST_SEALED, START
+from dosentelefon.device import LOG
+from dosentelefon.envelope import CLOCK_SKEW, MOST_BYTES, most_in
+from dosentelefon.errors import (
+    CarrierDown,
+    NotGiven,
+    Refused,
+    Spoiled,
+    TooMany,
+    Unsigned,
+)
+from dosentelefon.parcel import START
 
 MESSAGE = "msg"
 ENDINGS = {START: "zip", JOIN: "join", LIST: "list", "": MESSAGE}
@@ -101,12 +110,25 @@ class PostboxCarrier:
     def __init__(self, adds: WebdavCarrier, reads: WebdavCarrier, clears: bool) -> None:
         self._adds = adds
         self._reads = reads
-        self.clears = clears
+        self.clears = self.removes = clears
         self._held = []
         self._until = 0.0
 
-    def _all(self) -> list[Flat]:
-        if time.monotonic() >= self._until:
+    def until(self, end: float) -> "PostboxCarrier":
+        """
+        Args:
+            end: by time.monotonic, when also a call that is under way ends
+        """
+        adds, reads = self._adds.until(end), self._reads.until(end)
+        return PostboxCarrier(adds, reads, self.clears)
+
+    def _all(self, seen: bool = False) -> list[Flat]:
+        """
+        Args:
+            seen: whether the last list will do whatever its age, for only a file that
+                was in it may go
+        """
+        if not self._until or (not seen and time.monotonic() >= self._until):
             names = map(flat_of, self._names())
             self._held = sorted(filter(None, names), key=str)
             self._until = time.monotonic() + FRESH
@@ -121,22 +143,22 @@ class PostboxCarrier:
         places.remove(min(places, key=len))
         return {place.rsplit("/", 1)[-1] for place in places} - NO_FILE_NAMES
 
-    def _find(self, box: str, name: str) -> list[Flat]:
+    def _find(self, box: str, name: str, seen: bool = False) -> list[Flat]:
         """
         Args:
             name: one that list gave, which means one file, or one that put took, which
                 means all files of this name, for anybody can add more of them
+            seen: as in _all
         """
         recipient, sender, key, ending = split_name(box, name)
         listed = LISTED.fullmatch(name[-LISTED_LENGTH:])
         if listed and ending == MESSAGE:
             names = (listed[1], recipient, sender, key, *listed.group(2, 3))
             wanted = Flat(*names, ending)
-            return [one for one in self._all() if one == wanted]
+            return [one for one in self._all(seen) if one == wanted]
         wanted = Flat("", recipient, sender, key, mark_of(name), "", ending)
-        return [
-            one for one in self._all() if replace(one, time="", chance="") == wanted
-        ]
+        files = self._all(seen)
+        return [one for one in files if replace(one, time="", chance="") == wanted]
 
     def put(self, box: str, name: str, data: bytes) -> None:
         recipient, sender, key, ending = split_name(box, name)
@@ -163,10 +185,11 @@ class PostboxCarrier:
 
     def search(self, box: str, name: str, opens: Callable[[bytes], Any]) -> Any:
         why = Refused("there is no such file")
-        is_parcel = name.startswith(START)
-        most = MOST_SEALED if is_parcel else MOST_BYTES
-        end = time.monotonic() + (PARCEL_SECONDS if is_parcel else SECONDS)
+        most = most_in(name)
+        seconds = PARCEL_SECONDS if name.startswith(START) else SECONDS
+        end = time.monotonic() + seconds
         files = self._find(box, name)
+        newest = files[-MOST_NAMES:]
         for one in secrets.SystemRandom().sample(files, len(files)):
             if time.monotonic() > end:
                 raise TooMany("too many files of this name to try them all")
@@ -174,14 +197,15 @@ class PostboxCarrier:
                 return opens(self._reads.take(str(one), most))
             except Refused as reason:
                 why = why if isinstance(why, NotGiven) else reason
-                if self.clears and isinstance(reason, Spoiled):
+                stays = isinstance(reason, Unsigned) and one in newest
+                if self.clears and isinstance(reason, Spoiled) and not stays:
                     with suppress(CarrierDown):
                         self._drop(str(one))
         raise why
 
     def remove(self, box: str, name: str) -> None:
         if self.clears:
-            for one in self._find(box, name):
+            for one in self._find(box, name, seen=True):
                 demand(GONE, self._drop(str(one)))
 
     def _drop(self, name: str) -> tuple[int, bytes]:
@@ -214,9 +238,16 @@ class PostboxCarrier:
         names, stay, silent = self._names(), 0, 0
         if MARKER not in names:
             raise Refused("this folder is no postbox; invite makes it one")
+        server = self._reads.clock
+        if server is None:
+            LOG.warning("the server names no time; what lies in the future stays")
+        elif abs(now - server) > CLOCK_SKEW:
+            apart = abs(now - server)
+            LOG.warning("the clocks here and on the server are %s seconds apart", apart)
+        clocks = [now, inf if server is None else server]
         end = time.monotonic() + PARCEL_SECONDS
         for name in secrets.SystemRandom().sample([*names - {MARKER}], len(names) - 1):
-            reason = why_away(flat_of(name), now)
+            reason = why_away(flat_of(name), min(clocks), max(clocks))
             if reason:
                 if time.monotonic() > end:
                     raise CarrierDown("it is too slow; clean again for the rest")
@@ -234,12 +265,16 @@ class PostboxCarrier:
         return stay == 0
 
 
-def why_away(flat: Flat | None, now: int) -> str:
+def why_away(flat: Flat | None, early: float, late: float) -> str:
     """
-    Returns: why the owner removes a file, or nothing
+    Args:
+        early: the time of the clock here or of the one of the server, whichever is
+            behind, and late the other one, for either of them can be wrong
+    Returns:
+        why the owner removes a file, or nothing
     """
     if flat is None:
         return "its name is not one of a message"
-    if int(flat.time) > now + CLOCK_SKEW:
+    if int(flat.time) > late + CLOCK_SKEW:
         return "its time lies in the future"
-    return "it is over 14 days old" if int(flat.time) + KEPT <= now else ""
+    return "it is over 14 days old" if int(flat.time) + KEPT <= early else ""

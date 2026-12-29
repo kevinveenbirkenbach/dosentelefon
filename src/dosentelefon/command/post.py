@@ -4,7 +4,7 @@ import shutil
 import sys
 import time
 from argparse import Namespace
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from dosentelefon import inbox, outbox
@@ -15,13 +15,14 @@ from dosentelefon.command.private import write_new
 from dosentelefon.command.settings import Settings, load_settings
 from dosentelefon.command.terminal import drop_output, harmless, in_width, moment, say
 from dosentelefon.device import Device
-from dosentelefon.envelope import KEPT_AFTER_EXPIRY, MOST_BYTES, Message
+from dosentelefon.envelope import KEPT_AFTER_EXPIRY, MOST_BYTES, Message, digest_of
 from dosentelefon.errors import Refused
 from dosentelefon.files import write_whole
 from dosentelefon.parcel import KIND, MOST_PARCEL
 from dosentelefon.roles import key_name
 
 TAKEN = "taken"
+DIGEST = "sha256"
 
 
 @dataclass(frozen=True)
@@ -111,12 +112,19 @@ def mark_of(device: Device, sender: str, id: str) -> str:
     return f"{sender}-{pair}-{id}"
 
 
+def without_text(message: Message) -> dict:
+    """
+    Returns: what is kept of a shown message, with the sha256 in place of its text
+    """
+    facts = asdict(message)
+    return facts | {DIGEST: digest_of(facts.pop("text"))}
+
+
 def remember(device: Device, messages: list[Message], now: int) -> None:
     path = device.folder / "shown"
     shown = json.loads(path.read_bytes())
     for message in messages:
-        facts = asdict(message)
-        del facts["text"]
+        facts = without_text(message)
         mark = mark_of(device, message.sender, message.id)
         if shown.get(mark) != facts | {TAKEN: True}:
             shown[mark] = facts
@@ -132,10 +140,12 @@ def look(settings: Settings) -> Found:
     with open_device(settings) as device:
         now = seconds_now()
         check_carriers(device, now)
+        carriers = settings.carriers.values()
+        for carrier in carriers:
+            carrier.begin_look()
         found = inbox.scan(device, now)
         if found.messages:
             remember(device, found.messages, now)
-    carriers = settings.carriers.values()
     complete = not any(carrier.unread or carrier.missed for carrier in carriers)
     return Found(found.messages, found.gaps, complete, found.unread)
 
@@ -211,8 +221,11 @@ def shown_facts(device: Device, sender: str, id: str) -> dict:
     return facts
 
 
-def without_text(facts: dict) -> Message:
-    known = {name: fact for name, fact in facts.items() if name != TAKEN}
+def message_of(facts: dict) -> Message:
+    """
+    Returns: the message that was shown, without its text
+    """
+    known = {name: fact for name, fact in facts.items() if name not in (TAKEN, DIGEST)}
     return Message(**known, text="")
 
 
@@ -221,15 +234,15 @@ def facts_of(device: Device, message: Message) -> dict:
     Raises: Refused when another message was shown under this id since
     """
     facts = shown_facts(device, message.sender, message.id)
-    if without_text(facts) != replace(message, text=""):
+    if facts | {TAKEN: True} != without_text(message) | {TAKEN: True}:
         raise Refused(f"{message.sender} used the id {message.id} again")
     return facts
 
 
 def take_as_done(settings: Settings, message: Message) -> None:
     with open_device(settings) as device:
-        facts_of(device, message)
-        inbox.confirm(device, message, seconds_now())
+        facts = facts_of(device, message)
+        inbox.confirm(device, message, seconds_now(), facts[DIGEST])
 
 
 def was_taken(settings: Settings, message: Message) -> bool:
@@ -260,10 +273,11 @@ def take(arguments: Namespace) -> Code:
     sender, id = arguments.sender, arguments.id
     with open_device(load_settings(arguments.settings)) as device:
         now = seconds_now()
-        known = without_text(shown_facts(device, sender, id))
+        facts = shown_facts(device, sender, id)
+        known = message_of(facts)
         if known.kind != KIND:
             raise Refused(f"message {id} of {sender} brought no parcel")
-        message = inbox.read_again(device, known, now)
+        message = inbox.read_again(device, known, now, facts.get(DIGEST))
         save(arguments.file, inbox.open_parcel(device, message, now))
         note_taken(device, sender, id)
     return Code.DONE
@@ -272,5 +286,6 @@ def take(arguments: Namespace) -> Code:
 def confirm(arguments: Namespace) -> Code:
     with open_device(load_settings(arguments.settings)) as device:
         facts = shown_facts(device, arguments.sender, arguments.id)
-        inbox.confirm(device, without_text(facts), seconds_now())
+        known, digest = message_of(facts), facts.get(DIGEST)
+        inbox.confirm(device, known, seconds_now(), digest)
     return Code.DONE

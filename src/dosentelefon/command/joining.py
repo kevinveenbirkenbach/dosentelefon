@@ -102,18 +102,25 @@ def invited(device: Device, now: int) -> Iterator[tuple[str, str, int]]:
             yield path.name, facts["word"], facts["expiry"]
 
 
-def in_turn(device: Device) -> Iterator[tuple[str, str, int]]:
+def in_turn(device: Device) -> list[tuple[str, str, int]]:
     """
     Returns:
-        what invited does, in a random order and for TURN seconds, so that no
-        guest always comes last behind others that stall
+        what invited does, in a random order, so that no guest always comes last
+        behind others that stall
     """
-    end, found = time.monotonic() + TURN, list(invited(device, seconds_now()))
-    for one in secrets.SystemRandom().sample(found, len(found)):
-        if time.monotonic() > end:
-            say("admit took too long; call it again for the other guests")
-            return
-        yield one
+    found = list(invited(device, seconds_now()))
+    return secrets.SystemRandom().sample(found, len(found))
+
+
+def is_over(end: float) -> bool:
+    """
+    Args:
+        end: by time.monotonic, when no other guest has a turn
+    """
+    over = time.monotonic() > end
+    if over:
+        say("admit took too long; call it again for the other guests")
+    return over
 
 
 def with_guest(role_list: RoleList, host: str, name: str, guest: Role) -> RoleList:
@@ -194,10 +201,14 @@ def take_in_all(
         the device with each one on its list that answered alone, and why
         others are not
     """
-    carrier, troubles = device.carriers[carrier_name], set()
+    end, troubles = time.monotonic() + TURN, set()
+    carrier = device.carriers[carrier_name].until(end)
     for name, word, expiry in in_turn(device):
         if name in device.role_list.roles:
             continue
+        if is_over(end):
+            troubles.add(Code.CARRIER_DOWN)
+            break
         asked = carrier.rested()
         try:
             keys = answered(device, asked, name, word)
@@ -236,12 +247,15 @@ def hand_lists(
     """
     Returns:
         how many got the list they waited for, and whether the carrier did not
-        answer
+        answer or the time was over
     """
-    joined, down = 0, False
+    end, joined, down = time.monotonic() + TURN, 0, False
+    carrier = carrier.until(end)
     for name, _, _ in in_turn(device):
         if name not in device.role_list.roles:
             continue
+        if is_over(end):
+            return joined, True
         try:
             hand_list(device, carrier.rested(), name, owner_key)
         except CarrierDown as reason:

@@ -2,9 +2,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.carriers._host import Host, quoted
 from tests.carriers.webdav_server import PASSWORD, USER
 from tests.command._home import Home, call
-from tests.command._host import Host, quoted
 
 
 @pytest.fixture

@@ -1,4 +1,3 @@
-import time
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -8,49 +7,27 @@ from nacl.signing import SigningKey
 from dosentelefon.carriers.postbox import FLAT, MARKER, PostboxCarrier, mark_of
 from dosentelefon.carriers.webdav import Call, WebdavCarrier
 from dosentelefon.command.settings import WatchedCarrier
-from dosentelefon.device import name_start
+from dosentelefon.device import file_name, name_start
+from dosentelefon.envelope import seal
 from dosentelefon.errors import CarrierDown, Refused, TooMany
-from dosentelefon.inbox import confirm, open_parcel, read, read_again
+from dosentelefon.inbox import Scan, confirm, open_parcel, read, read_again, scan
 from dosentelefon.outbox import deliver, send, send_parcel
 from dosentelefon.roles import key_name
-from tests.carriers.webdav_server import PASSWORD, USER
+from tests.carriers._link_server import names_in
+from tests.carriers.webdav_server import Handler
 from tests.samples import DAY
 
-NOBODY = ("anonymous", "")
 DATA = bytes(range(256)) * 4096
 
 
-@pytest.fixture
-def now():
-    return int(time.time())
-
-
-@pytest.fixture
-def ends(link_server):
-    """The postbox as its owner, who clears it, and as a guest with both links."""
-    base = f"http://127.0.0.1:{link_server.server_port}"
-    own = WebdavCarrier(f"{base}/dav", USER, PASSWORD)
-    adds, reads = (
-        WebdavCarrier(f"{base}/{link}", *NOBODY) for link in ("adds", "reads")
-    )
-    return PostboxCarrier(own, own, True), PostboxCarrier(adds, reads, False)
-
-
-@pytest.fixture
-def pair(ends, devices, role_list):
-    late = {
-        name: replace(role, expiry=role.expiry + 10_000 * DAY)
-        for name, role in role_list.roles.items()
-    }
-    late_list = replace(role_list, roles=late)
-    return tuple(
-        replace(devices[name], carriers={"first": end}, role_list=late_list)
-        for name, end in (("robots", ends[0]), ("walle", ends[1]))
-    )
-
-
-def names_in(server):
-    return sorted(path.name for path in server.root.iterdir())
+def with_new_key(device):
+    """
+    Returns: the device with a new key, and the list that names this key
+    """
+    key, roles = SigningKey.generate(), device.role_list.roles
+    entry = replace(roles[device.role], key=key.verify_key)
+    changed = replace(device.role_list, roles=roles | {device.role: entry})
+    return replace(device, key=key, role_list=changed), changed
 
 
 def test_a_guest_and_the_owner_talk_and_the_owner_clears(pair, link_server, now):
@@ -105,18 +82,48 @@ def test_a_message_that_was_uploaded_twice_counts_once(pair, link_server, now):
     assert names_in(link_server) == []
 
 
+def lay(server, name, moments):
+    """
+    Args:
+        name: of a message as the library says it
+        moments: the times of the uploads its file then has, one copy for each
+    """
+    [path] = server.root.glob(f"*-{mark_of(name)}-*")
+    data = path.read_bytes()
+    path.unlink()
+    for moment in moments:
+        path.with_name(f"{moment}{path.name[10:]}").write_bytes(data)
+
+
+@pytest.mark.parametrize("copied", [(0, 0, 0), (0, 1, 2)])
+def test_copies_of_old_messages_make_no_message_missing(
+    pair, link_server, now, monkeypatch, copied
+):
+    owner, guest = pair
+    sent = [send(guest, "robots", "message", "text", now, now + DAY) for _ in range(6)]
+    deliver(guest, now)
+    for number, message in enumerate(sent):
+        copies = [now + 41 + place for place, one in enumerate(copied) if one == number]
+        name = file_name(message, owner.key.verify_key)
+        lay(link_server, name, [now + 10 * number, *copies])
+    with monkeypatch.context() as short:
+        short.setattr("dosentelefon.inbox.MOST_TEXT", 3 * len("text") - 1)
+        first = scan(owner, now)
+    assert sent[5] in first.messages
+    assert first.gaps == {}
+    assert first.unread
+    for message in first.messages:
+        confirm(owner, message, now)
+    rest = [message for message in sent if message not in first.messages]
+    assert scan(owner, now) == Scan(rest, {}, {})
+
+
 def test_mail_for_a_new_key_is_left_alone_by_a_device_with_the_old_one(
     pair, link_server, now
 ):
     old, guest = pair
-    new_key = SigningKey.generate()
-    roles = old.role_list.roles
-    entry = replace(roles["robots"], key=new_key.verify_key)
-    changed = replace(old.role_list, roles=roles | {"robots": entry})
-    new, guest = (
-        replace(old, key=new_key, role_list=changed),
-        replace(guest, role_list=changed),
-    )
+    new, changed = with_new_key(old)
+    guest = replace(guest, role_list=changed)
     sent = send_parcel(guest, "robots", ("the work", DATA), now, now + DAY)
     deliver(guest, now)
     assert read(old, now)[0] == []
@@ -182,11 +189,7 @@ def test_the_newest_mail_with_a_newer_key_waits_for_the_new_list(
     pair, link_server, now, monkeypatch
 ):
     owner, guest = pair
-    new_key = SigningKey.generate()
-    roles = owner.role_list.roles
-    entry = replace(roles["walle"], key=new_key.verify_key)
-    changed = replace(owner.role_list, roles=roles | {"walle": entry})
-    guest = replace(guest, key=new_key, role_list=changed)
+    guest, changed = with_new_key(guest)
     sent = [
         send(guest, "robots", "message", text, now, now + DAY)
         for text in ("one", "two")
@@ -197,6 +200,47 @@ def test_the_newest_mail_with_a_newer_key_waits_for_the_new_list(
     monkeypatch.setattr("dosentelefon.carrier.MOST_NAMES", 1)
     assert read(owner, now)[0] == []
     assert len(names_in(link_server)) == 1
+
+
+def test_a_search_leaves_mail_with_a_newer_key_for_the_new_list(pair, now):
+    owner, guest = pair
+    guest, changed = with_new_key(guest)
+    sent = send(guest, "robots", "message", "one", now, now + DAY)
+    deliver(guest, now)
+    with pytest.raises(Refused):
+        read_again(owner, sent, now)
+    assert read(replace(owner, role_list=changed), now)[0] == [sent]
+
+
+def test_a_search_keeps_only_the_newest_files_with_a_foreign_signature(
+    pair, link_server, now, monkeypatch
+):
+    owner, guest = pair
+    stranger, _ = with_new_key(guest)
+    sent = send(stranger, "robots", "message", "one", now, now + DAY)
+    deliver(stranger, now)
+    [name] = names_in(link_server)
+    sealed = (link_server.root / name).read_bytes()
+    for second in range(3):
+        older = f"{1000000000 + second}{name[10:]}"
+        (link_server.root / older).write_bytes(sealed)
+    owner.carriers["first"]._until = 0
+    monkeypatch.setattr("dosentelefon.carriers.postbox.MOST_NAMES", 1)
+    with pytest.raises(Refused):
+        read_again(owner, sent, now)
+    assert names_in(link_server) == [name]
+
+
+def test_a_search_leaves_a_message_with_another_text_for_the_next_read(pair, now):
+    owner, guest = pair
+    first = send(guest, "robots", "message", "one", now, now + DAY)
+    second = replace(first, text="two")
+    key = owner.key.verify_key
+    sealed = seal(second, guest.key, key)
+    guest.carriers["first"].put("robots-walle", file_name(second, key), sealed)
+    with pytest.raises(Refused):
+        read_again(owner, first, now)
+    assert read(owner, now)[0] == [second]
 
 
 def shadow(server, ending):
@@ -329,7 +373,9 @@ def test_a_folder_with_other_files_is_no_postbox_and_is_never_cleaned(
     assert names_in(link_server) == ["photo.jpg"]
 
 
-def test_clean_removes_old_foreign_and_misnamed_files_only(ends, link_server, now):
+def test_clean_removes_old_foreign_and_misnamed_files_only(
+    ends, link_server, now, caplog
+):
     owner = ends[0]
     owner.found()
     mark = f"{'ab' * 8}-{'cd' * 8}-{'ef' * 8}"
@@ -351,12 +397,58 @@ def test_clean_removes_old_foreign_and_misnamed_files_only(ends, link_server, no
     assert owner.clean(now, told.__setitem__)
     assert names_in(link_server) == sorted([*kept, MARKER])
     assert set(told) == set(away)
+    assert caplog.text == ""
     assert all(reason in told[name] for name, reason in away.items())
+
+
+@pytest.mark.parametrize("ahead", [-DAY, -600, 600, 30 * DAY])
+def test_clean_keeps_current_mail_when_the_clock_of_the_host_is_wrong(
+    ends, link_server, now, caplog, ahead
+):
+    owner = ends[0]
+    owner.found()
+    mark = f"{'ab' * 8}-{'cd' * 8}-{'ef' * 8}"
+    current = f"{now}-robots-walle-{mark}.msg"
+    old = f"{now - 60 * DAY}-robots-walle-{mark}.msg"
+    late = f"{now + 60 * DAY}-robots-walle-{mark}.msg"
+    for name in (current, old, late):
+        (link_server.root / name).write_bytes(b"x")
+    assert owner.clean(now + ahead, lambda *_: None)
+    assert names_in(link_server) == [current, MARKER]
+    assert "seconds apart" in caplog.text
+
+
+NO_TIMES = [
+    "",
+    "soon",
+    "Tue, 29 Dec 2026 08:00:00 CET",
+    "Tue, 29 Dec 99999999999999999999 08:00:00 GMT",
+]
+
+
+@pytest.fixture(params=NO_TIMES)
+def no_time(request, monkeypatch):
+    monkeypatch.setattr(Handler, "date_time_string", lambda _: request.param)
+
+
+@pytest.mark.usefixtures("no_time")
+def test_clean_keeps_what_lies_in_the_future_when_the_server_names_no_time(
+    ends, link_server, now, caplog
+):
+    owner = ends[0]
+    owner.found()
+    mark = f"{'ab' * 8}-{'cd' * 8}-{'ef' * 8}"
+    names = [f"{now + days * DAY}-robots-walle-{mark}.msg" for days in (-60, 0, 60)]
+    for name in names:
+        (link_server.root / name).write_bytes(b"x")
+    assert owner.clean(now, lambda *_: None)
+    assert names_in(link_server) == [*names[1:], MARKER]
+    assert "names no time" in caplog.text
 
 
 def test_a_link_that_ended_counts_as_a_carrier_that_is_down(link_server):
     base = f"http://127.0.0.1:{link_server.server_port}/gone"
-    gone = WebdavCarrier(base, *NOBODY)
+    gone = WebdavCarrier(base, "anonymous", "")
     with pytest.raises(CarrierDown):
         PostboxCarrier(gone, gone, False).put("robots-walle", "robots-1", b"x")
     with pytest.raises(CarrierDown):

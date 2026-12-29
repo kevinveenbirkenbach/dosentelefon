@@ -1,12 +1,13 @@
 import re
 from dataclasses import astuple, dataclass, field, fields
+from hashlib import sha256
 
 from nacl.exceptions import CryptoError
 from nacl.public import SealedBox
 from nacl.signing import SigningKey, VerifyKey
 
 from dosentelefon.errors import Refused, Spoiled, Unsigned
-from dosentelefon.parcel import KIND, split_parcel
+from dosentelefon.parcel import KIND, MOST_SEALED, START, split_parcel
 
 VERSION = 1
 KINDS = ("message", "question", "receipt", "sign-of-life", "handover", KIND)
@@ -59,6 +60,17 @@ def split_question(text: str) -> tuple[str, list[str]]:
     return question, [
         line.removeprefix(CHOICE) for line in lines if line.startswith(CHOICE)
     ]
+
+
+def most_in(name: str) -> int:
+    """
+    Returns: how many bytes the file with this name may have
+    """
+    return MOST_SEALED if name.startswith(START) else MOST_BYTES
+
+
+def digest_of(text: str) -> str:
+    return sha256(text.encode()).hexdigest()
 
 
 def check_text(message: Message) -> None:

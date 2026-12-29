@@ -7,6 +7,7 @@ from dosentelefon.errors import CarrierDown, Refused
 class MemoryCarrier:
     def __init__(self):
         self.clears = False
+        self.removes = True
         self.files = {}
         self.down = False
         self.lose_answers = False

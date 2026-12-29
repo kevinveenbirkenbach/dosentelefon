@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+HOME = Path.home()
+COMMAND = HOME / "venv" / "bin" / "dosentelefon"
+SETTINGS = HOME / ".config" / "dosentelefon" / "settings.toml"
+
+os.umask(0o077)
+line = sys.stdin.read()
+message = json.loads(line)
+if message["kind"] == "parcel":
+    parcels, name = HOME / "parcels", [message["sender"], message["id"]]
+    parcels.mkdir(exist_ok=True)
+    words = [COMMAND, "take", "--settings", SETTINGS, *name, parcels / "-".join(name)]
+    taken = subprocess.run(words, check=False)
+    if taken.returncode:
+        sys.exit(taken.returncode)
+with open(HOME / "messages.jsonl", "a") as file:
+    file.write(line)
