@@ -18,41 +18,39 @@ from dosentelefon.roles import (
 from tests.samples import DAY, NOW
 
 
-def signed_json(operator, body):
+def signed_json(owner, body):
     return bytes(
-        operator.sign(PURPOSE + json.dumps(body, sort_keys=True, indent=1).encode())
+        owner.sign(PURPOSE + json.dumps(body, sort_keys=True, indent=1).encode())
     )
 
 
-def test_a_signed_list_opens_to_the_same_list(operator, role_list):
-    assert open_list(sign_list(role_list, operator), operator.verify_key) == role_list
+def test_a_signed_list_opens_to_the_same_list(owner, role_list):
+    assert open_list(sign_list(role_list, owner), owner.verify_key) == role_list
 
 
-def test_a_list_signed_by_another_key_is_refused(operator, role_list):
-    with pytest.raises(Refused, match="operator"):
-        open_list(sign_list(role_list, SigningKey.generate()), operator.verify_key)
+def test_a_list_signed_by_another_key_is_refused(owner, role_list):
+    with pytest.raises(Refused, match="owner"):
+        open_list(sign_list(role_list, SigningKey.generate()), owner.verify_key)
 
 
-def test_a_list_with_a_changed_byte_is_refused(operator, role_list):
-    signed = sign_list(role_list, operator)
+def test_a_list_with_a_changed_byte_is_refused(owner, role_list):
+    signed = sign_list(role_list, owner)
     for place in range(0, len(signed), 7):
         changed = bytearray(signed)
         changed[place] ^= 1
-        with pytest.raises(Refused, match="operator"):
-            open_list(bytes(changed), operator.verify_key)
+        with pytest.raises(Refused, match="owner"):
+            open_list(bytes(changed), owner.verify_key)
 
 
-def test_a_signature_for_something_else_is_no_list(operator, role_list):
+def test_a_signature_for_something_else_is_no_list(owner, role_list):
     body = encode_list(role_list).removeprefix(PURPOSE)
     with pytest.raises(Refused, match="fixed form"):
-        open_list(bytes(operator.sign(body)), operator.verify_key)
+        open_list(bytes(owner.sign(body)), owner.verify_key)
 
 
-def test_a_list_over_the_limit_is_refused(operator):
+def test_a_list_over_the_limit_is_refused(owner):
     with pytest.raises(Refused, match="64 KiB"):
-        open_list(
-            bytes(operator.sign(PURPOSE + b" " * MOST_BYTES)), operator.verify_key
-        )
+        open_list(bytes(owner.sign(PURPOSE + b" " * MOST_BYTES)), owner.verify_key)
 
 
 @pytest.mark.parametrize(
@@ -68,23 +66,23 @@ def test_a_list_over_the_limit_is_refused(operator):
         {"extra": 1},
     ],
 )
-def test_a_role_in_the_wrong_form_is_refused(change, operator, role_list):
+def test_a_role_in_the_wrong_form_is_refused(change, owner, role_list):
     body = json.loads(encode_list(role_list).removeprefix(PURPOSE))
     body["roles"]["walle"].update(change)
     with pytest.raises(Refused, match="fixed form"):
-        open_list(signed_json(operator, body), operator.verify_key)
+        open_list(signed_json(owner, body), owner.verify_key)
 
 
 @pytest.mark.parametrize("body", [[], {}, {"number": 1}, {"number": 1.5, "roles": {}}])
-def test_a_body_in_the_wrong_form_is_refused(body, operator):
+def test_a_body_in_the_wrong_form_is_refused(body, owner):
     with pytest.raises(Refused, match="fixed form"):
-        open_list(signed_json(operator, body), operator.verify_key)
+        open_list(signed_json(owner, body), owner.verify_key)
 
 
-def test_a_name_that_is_no_role_name_is_refused(operator, role_list):
+def test_a_name_that_is_no_role_name_is_refused(owner, role_list):
     odd = RoleList(1, {"walle-robots": role_list.roles["walle"]})
     with pytest.raises(Refused, match="role name"):
-        open_list(sign_list(odd, operator), operator.verify_key)
+        open_list(sign_list(odd, owner), owner.verify_key)
 
 
 def test_an_unknown_and_an_expired_role_are_refused(role_list):

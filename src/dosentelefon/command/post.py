@@ -4,7 +4,7 @@ import shutil
 import sys
 import time
 from argparse import Namespace
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from dosentelefon import inbox, outbox
@@ -30,11 +30,13 @@ class Found:
     Args:
         gaps: per sender the first and the last number of each missing stretch
         complete: whether every carrier was read to its end
+        unread: per sender the same as gaps of each stretch that was not read yet
     """
 
     messages: list[Message]
-    gaps: dict[str, list[tuple[int, int]]]
+    gaps: dict[str, inbox.Stretches]
     complete: bool
+    unread: dict[str, inbox.Stretches] = field(default_factory=dict)
 
 
 def seconds_now() -> int:
@@ -130,12 +132,12 @@ def look(settings: Settings) -> Found:
     with open_device(settings) as device:
         now = seconds_now()
         check_carriers(device, now)
-        messages, gaps = inbox.read(device, now)
-        if messages:
-            remember(device, messages, now)
+        found = inbox.scan(device, now)
+        if found.messages:
+            remember(device, found.messages, now)
     carriers = settings.carriers.values()
     complete = not any(carrier.unread or carrier.missed for carrier in carriers)
-    return Found(messages, gaps, complete)
+    return Found(found.messages, found.gaps, complete, found.unread)
 
 
 def code_of(found: Found) -> Code:
@@ -170,13 +172,16 @@ def as_text(message: Message, settings_file: Path) -> str:
     )
 
 
-def show_gap(sender: str, stretch: tuple[int, int], as_object: bool) -> str:
+def show_stretch(kind: str, sender: str, stretch: tuple[int, int]) -> str:
+    """
+    Args:
+        kind: gap for what is missing, unread for what was not read yet
+    """
     first, last = stretch
-    if as_object:
-        return json.dumps(
-            {"type": "gap", "sender": sender, "first": first, "last": last}
-        )
-    return f"Gap: the messages {first} to {last} of {sender} are missing."
+    why = "missing."
+    if kind == "unread":
+        why = "not read yet. Confirm the newer ones, then read again."
+    return f"Gap: the messages {first} to {last} of {sender} are {why}"
 
 
 def read(arguments: Namespace) -> Code:
@@ -186,9 +191,12 @@ def read(arguments: Namespace) -> Code:
             print(as_json(message))
         else:
             print(as_text(message, arguments.settings))
-    for sender, stretches in found.gaps.items():
-        for stretch in stretches:
-            print(show_gap(sender, stretch, arguments.json))
+    for kind, stretches_of in (("gap", found.gaps), ("unread", found.unread)):
+        for sender, stretches in stretches_of.items():
+            for first, last in stretches:
+                facts = {"type": kind, "sender": sender, "first": first, "last": last}
+                told = show_stretch(kind, sender, (first, last))
+                print(json.dumps(facts) if arguments.json else told)
     code = code_of(found)
     if code is Code.NOTHING_NEW:
         say("nothing new")

@@ -28,7 +28,7 @@ from dosentelefon.command.terminal import say
 from dosentelefon.device import own_role
 from dosentelefon.envelope import Message
 from dosentelefon.errors import Refused
-from dosentelefon.inbox import known_from
+from dosentelefon.inbox import Stretches, known_from
 from dosentelefon.parcel import KIND
 from dosentelefon.roles import check_right
 
@@ -153,7 +153,7 @@ class Handler:
         self._seconds = seconds
         self._due = defaultdict(float)
         self._failed = set()
-        self._told = {}
+        self._told = ({}, {})
         self.stop = Stop()
 
     def _hand_over(self, message: Message) -> bool:
@@ -217,9 +217,10 @@ class Handler:
 
     def _look(self) -> Found:
         found = look(self._settings)
-        if found.messages and found.gaps != self._told:
-            self._told = found.gaps
-            tell_gaps(found.gaps)
+        if found.messages and (found.gaps, found.unread) != self._told:
+            self._told = (found.gaps, found.unread)
+            tell_stretches("missing", found.gaps)
+            tell_stretches("not read yet", found.unread)
         return found
 
     def _look_again(self, messages: list[Message]) -> list[Message]:
@@ -246,11 +247,15 @@ class Handler:
         return Code.REFUSED if self._failed else code_of(first)
 
 
-def tell_gaps(gaps: dict[str, list[tuple[int, int]]]) -> None:
-    for sender, stretches in gaps.items():
+def tell_stretches(what: str, stretches_of: dict[str, Stretches]) -> None:
+    """
+    Args:
+        what: what the messages with these numbers are
+    """
+    for sender, stretches in stretches_of.items():
         count = sum(last - first + 1 for first, last in stretches)
         say(
-            f"Gap: {count} messages of {sender} are missing, the first is "
+            f"Gap: {count} messages of {sender} are {what}, the first is "
             f"{stretches[0][0]}, the last {stretches[-1][1]}"
         )
 

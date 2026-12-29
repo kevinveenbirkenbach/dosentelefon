@@ -30,12 +30,12 @@ class Device:
     carriers: dict[str, Carrier]
 
 
-def set_up(folder: Path, signed_list: bytes, operator_key: VerifyKey) -> RoleList:
+def set_up(folder: Path, signed_list: bytes, owner_key: VerifyKey) -> RoleList:
     """
     Args:
         folder: must not exist yet; it will hold waiting messages in the clear
     """
-    role_list = open_list(signed_list, operator_key)
+    role_list = open_list(signed_list, owner_key)
     folder.mkdir(mode=0o700)
     (folder / "waiting").mkdir()
     write_whole(folder / "numbers", b"{}")
@@ -44,12 +44,12 @@ def set_up(folder: Path, signed_list: bytes, operator_key: VerifyKey) -> RoleLis
     return role_list
 
 
-def load_list(folder: Path, operator_key: VerifyKey) -> RoleList:
-    return open_list((folder / "list").read_bytes(), operator_key)
+def load_list(folder: Path, owner_key: VerifyKey) -> RoleList:
+    return open_list((folder / "list").read_bytes(), owner_key)
 
 
-def replace_list(folder: Path, signed_list: bytes, operator_key: VerifyKey) -> RoleList:
-    new, used = open_list(signed_list, operator_key), load_list(folder, operator_key)
+def replace_list(folder: Path, signed_list: bytes, owner_key: VerifyKey) -> RoleList:
+    new, used = open_list(signed_list, owner_key), load_list(folder, owner_key)
     if new.number <= used.number and new != used:
         raise Refused(f"the list has the number {new.number}, in use is {used.number}")
     write_whole(folder / "list", signed_list)

@@ -251,12 +251,12 @@ def test_two_copies_on_two_carriers_arrive_once(walle, robots, carriers):
 
 
 def test_a_message_waits_while_no_carrier_answers_and_a_restart_loses_none(
-    walle, robots, carriers, operator
+    walle, robots, carriers, owner
 ):
     carriers["first"].down = carriers["second"].down = True
     sent = [write(walle, "robots", text, NOW) for text in ("one", "two")]
     carriers["first"].down = carriers["second"].down = False
-    restarted = replace(walle, role_list=load_list(walle.folder, operator.verify_key))
+    restarted = replace(walle, role_list=load_list(walle.folder, owner.verify_key))
     sent.append(write(restarted, "robots", "three", NOW))
     assert read(robots, NOW) == (sent, {})
     assert [message.number for message in sent] == [1, 2, 3]

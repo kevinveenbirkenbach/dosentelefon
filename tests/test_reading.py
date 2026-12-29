@@ -5,7 +5,7 @@ from dosentelefon import inbox
 from dosentelefon.carrier import MOST_NAMES
 from dosentelefon.device import file_name
 from dosentelefon.envelope import seal
-from dosentelefon.inbox import confirm, read
+from dosentelefon.inbox import Scan, confirm, read, scan
 from dosentelefon.outbox import deliver, send
 from tests.samples import BOX, DAY, NOW, TEXT, junk_name, write
 
@@ -113,3 +113,64 @@ def test_a_slow_carrier_does_not_keep_the_next_one_waiting(
     begin = time.monotonic()
     assert read(robots, NOW)[0] == [sent]
     assert time.monotonic() - begin < 2
+
+
+def test_a_sender_with_much_text_has_unread_messages_and_no_missing_ones(
+    walle, robots, monkeypatch
+):
+    monkeypatch.setattr(inbox, "MOST_TEXT", 2 * len(TEXT))
+    sent = [write(walle, "robots", TEXT, NOW) for _ in range(5)]
+    found = scan(robots, NOW)
+    assert found == Scan(sent[2:], {}, {"walle": [(1, 2)]})
+    assert read(robots, NOW) == (sent[2:], {"walle": [(1, 2)]})
+
+
+def test_a_message_that_is_gone_is_missing_as_soon_as_all_before_it_were_read(
+    walle, robots, carriers, monkeypatch
+):
+    sent = [write(walle, "robots", TEXT, NOW) for _ in range(6)]
+    for lost in (sent[0], sent[4]):
+        del carriers["first"].files[BOX, file_name(lost, robots.key.verify_key)]
+    monkeypatch.setattr(inbox, "MOST_TEXT", 2 * len(TEXT) - 1)
+    found = scan(robots, NOW)
+    assert (found.gaps, found.unread) == ({"walle": [(5, 5)]}, {"walle": [(1, 3)]})
+    confirm(robots, sent[5], NOW)
+    monkeypatch.setattr(inbox, "MOST_TEXT", 3 * len(TEXT))
+    found = scan(robots, NOW)
+    assert (found.gaps, found.unread) == ({"walle": [(1, 1), (5, 5)]}, {})
+
+
+def test_copies_of_a_message_bring_no_reader_past_the_limit(
+    walle, robots, carriers, monkeypatch
+):
+    monkeypatch.setattr(inbox, "MOST_TEXT", 2 * len(TEXT) - 1)
+    old, new = (write(walle, "robots", TEXT, NOW) for _ in range(2))
+    files = carriers["first"].files
+    sealed = files[BOX, file_name(new, robots.key.verify_key)]
+    files.update({(BOX, junk_name(robots, 900 + n)): sealed for n in range(20)})
+    asked, fetch = [], carriers["first"].fetch
+    monkeypatch.setattr(
+        carriers["first"], "fetch", lambda *name: asked.append(name) or fetch(*name)
+    )
+    assert scan(robots, NOW) == Scan([new], {}, {"walle": [(old.number, old.number)]})
+    assert len(asked) == 2
+
+
+def test_a_second_carrier_with_the_same_messages_brings_no_older_ones(
+    walle, robots, carriers, monkeypatch
+):
+    sent = [write(walle, "robots", TEXT, NOW) for _ in range(5)]
+    carriers["second"].files.update(carriers["first"].files)
+    monkeypatch.setattr(inbox, "MOST_TEXT", 2 * len(TEXT) - 1)
+    assert scan(robots, NOW) == Scan(sent[3:], {}, {"walle": [(1, 3)]})
+
+
+def test_of_two_messages_with_one_id_the_newer_comes_and_the_other_is_told(
+    walle, robots, carriers
+):
+    old, new = (write(walle, "robots", TEXT, NOW) for _ in range(2))
+    same = replace(old, id=new.id)
+    name = file_name(old, robots.key.verify_key)
+    sealed = seal(same, walle.key, robots.key.verify_key)
+    carriers["first"].files[BOX, name] = sealed
+    assert scan(robots, NOW) == Scan([new], {"walle": [(old.number, old.number)]}, {})

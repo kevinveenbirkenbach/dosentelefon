@@ -1,4 +1,5 @@
 import socket
+import struct
 import threading
 import time
 from types import SimpleNamespace
@@ -147,6 +148,28 @@ def test_an_answer_with_a_long_head_is_read(hostile):
     assert carrier.fetch("robots-walle", "robots-1") == b"one"
 
 
+@pytest.mark.parametrize("early", [b"102 Processing", b"103 Early Hints"])
+def test_an_answer_that_is_not_the_last_one_is_read_over(hostile, early):
+    first = HEAD % early + b"Link: </a>; rel=preload\r\nContent-Length: 9\r\n\r\n"
+    last = HEAD % b"200 OK" + b"Content-Length: 3\r\n\r\none"
+    carrier = hostile([HEAD % b"100 Continue" + b"\r\n", first, first, last], 0.01)
+    assert carrier.fetch("robots-walle", "robots-1") == b"one"
+
+
+def test_answers_that_never_become_the_last_one_are_left_at_the_limit(hostile):
+    pieces = [HEAD % b"103 Early Hints" + b"X: " + b"x" * 8000 + b"\r\n\r\n"] * 5
+    last = HEAD % b"200 OK" + b"Content-Length: 3\r\n\r\none"
+    with pytest.raises(CarrierDown, match="LineTooLong"):
+        hostile([*pieces, last], 0).fetch("robots-walle", "robots-1")
+
+
+def test_another_way_to_speak_is_no_answer(hostile):
+    last = HEAD % b"200 OK" + b"Content-Length: 3\r\n\r\none"
+    switched = hostile([HEAD % b"101 Switching Protocols" + b"\r\n", last], 0)
+    with pytest.raises(NotGiven, match="101"):
+        switched.fetch("robots-walle", "robots-1")
+
+
 def test_a_server_that_drips_is_left_after_the_time_limit(hostile, monkeypatch):
     monkeypatch.setattr(webdav, "SECONDS", 0.3)
     pieces = [HEAD % b"200 OK" + b"Content-Length: 1000\r\n\r\n", *[b"x"] * 100]
@@ -154,6 +177,32 @@ def test_a_server_that_drips_is_left_after_the_time_limit(hostile, monkeypatch):
     with pytest.raises(CarrierDown):
         hostile(pieces, 0.05).fetch("robots-walle", "robots-1")
     assert time.monotonic() - begin < 2
+
+
+def test_a_limit_that_meets_an_ended_connection_prints_nothing(monkeypatch):
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def serve():
+        peer, _ = listener.accept()
+        peer.recv(65536)
+        peer.sendall(HEAD % b"200 OK" + b"Content-Length: 1000\r\n\r\n")
+        time.sleep(0.1)
+        peer.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        peer.close()
+
+    def read_after_the_limit(answer, most):
+        time.sleep(0.6)
+        return read_most(answer, most)
+
+    told = []
+    monkeypatch.setattr(threading, "excepthook", told.append)
+    monkeypatch.setattr(webdav, "SECONDS", 0.3)
+    monkeypatch.setattr(webdav, "read_most", read_after_the_limit)
+    threading.Thread(target=serve, daemon=True).start()
+    address = f"http://127.0.0.1:{listener.getsockname()[1]}/dav"
+    with listener, pytest.raises(CarrierDown):
+        WebdavCarrier(address, USER, PASSWORD).fetch("robots-walle", "robots-1")
+    assert told == []
 
 
 @pytest.mark.parametrize(

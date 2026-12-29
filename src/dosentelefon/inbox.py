@@ -1,6 +1,6 @@
 import json
 from collections.abc import Callable, Iterator
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from time import monotonic
 from typing import Any
 
@@ -22,6 +22,23 @@ from dosentelefon.roles import check_right, find_role, key_name
 
 SECONDS = 60
 MOST_TEXT = 4 * 1024 * 1024
+
+Stretches = list[tuple[int, int]]
+
+
+@dataclass(frozen=True)
+class Scan:
+    """
+    Args:
+        messages: by sender and number, each again until confirm is called for it
+        gaps: per sender the first and the last number of each missing stretch
+        unread: per sender the same of each stretch behind the newest MOST_TEXT, which
+            comes once the messages before it are confirmed
+    """
+
+    messages: list[Message]
+    gaps: dict[str, Stretches]
+    unread: dict[str, Stretches]
 
 
 def open_message(device: Device, sender: str, sealed: bytes, now: int) -> Message:
@@ -59,13 +76,25 @@ def forget_expired(known: dict, clock: int) -> None:
             del known["ids"][name]
 
 
-def find_gaps(known: dict) -> list[tuple[int, int]]:
+def find_gaps(known: dict) -> Stretches:
     gaps, last = [], known["counted_to"]
     for number in sorted(number for number, _ in known["ids"].values()):
         if number > last + 1:
             gaps.append((last + 1, number - 1))
         last = max(last, number)
     return gaps
+
+
+def split_gaps(gaps: Stretches, begin: int) -> tuple[Stretches, Stretches]:
+    """
+    Args:
+        begin: the first number from which on every carrier was read
+    Returns:
+        what is missing from there on, and what lies before it
+    """
+    missing = [(max(first, begin), last) for first, last in gaps if last >= begin]
+    before = [(first, min(last, begin - 1)) for first, last in gaps if first < begin]
+    return missing, before
 
 
 def drop(carrier: Carrier, box: str, name: str) -> bool:
@@ -147,12 +176,29 @@ def read_box(
         newest = False
 
 
-def read(
-    device: Device, now: int
-) -> tuple[list[Message], dict[str, list[tuple[int, int]]]]:
+def keep_newest(found: dict, sender: str, messages: Iterator[Message]) -> int:
     """
-    Returns: the messages by sender and number, each again until confirm is called for
-        it, and per sender the first and the last number of each missing stretch
+    Args:
+        found: takes the messages of up to MOST_TEXT, a copy counts like any other
+        messages: those of one carrier, the newest first
+    Returns:
+        the number at which the limit was passed, 0 when all were taken
+    """
+    size = 0
+    for message in messages:
+        found.setdefault((sender, message.id), message)
+        size += len(message.text)
+        if size > MOST_TEXT:
+            return message.number
+    return 0
+
+
+def collect(
+    device: Device, now: int
+) -> tuple[list[Message], dict[str, Stretches], dict[str, int]]:
+    """
+    Returns: the messages by sender and number, and per sender the gaps and the first
+        number from which on every carrier was read
     """
     me = own_role(device, now)
     seen = json.loads((device.folder / "seen").read_bytes())
@@ -161,16 +207,13 @@ def read(
         for name, role in device.role_list.roles.items()
         if device.role in role.may_write_to or name in me.may_write_to
     }
-    found = {}
+    found, begins = {}, dict.fromkeys(known_of, 0)
     for carrier_name, carrier in carriers_of(device, me):
         for sender in known_of:
-            size = 0
             try:
-                for message in read_box(device, carrier, sender, seen, now):
-                    found.setdefault((sender, message.id), message)
-                    size += len(message.text)
-                    if size > MOST_TEXT:
-                        break
+                box = read_box(device, carrier, sender, seen, now)
+                begin = keep_newest(found, sender, box)
+                begins[sender] = max(begins[sender], begin)
             except CarrierDown as reason:
                 LOG.warning(
                     "the carrier %s stopped at %s: %s", carrier_name, sender, reason
@@ -182,7 +225,29 @@ def read(
         ids = known_of[message.sender]["ids"]
         ids[message.id] = [message.number, message.expiry]
     gaps = {sender: find_gaps(known) for sender, known in known_of.items()}
-    return messages, {sender: missing for sender, missing in gaps.items() if missing}
+    return messages, gaps, begins
+
+
+def filled(stretches: dict[str, Stretches]) -> dict[str, Stretches]:
+    return {sender: some for sender, some in stretches.items() if some}
+
+
+def read(device: Device, now: int) -> tuple[list[Message], dict[str, Stretches]]:
+    """
+    Returns:
+        the messages by sender and number, each again until confirm is called for it
+        and per sender the first and the last number of each stretch not received
+    """
+    messages, gaps, _ = collect(device, now)
+    return messages, filled(gaps)
+
+
+def scan(device: Device, now: int) -> Scan:
+    messages, gaps, begins = collect(device, now)
+    parts = {sender: split_gaps(some, begins[sender]) for sender, some in gaps.items()}
+    missing = {sender: part for sender, (part, _) in parts.items()}
+    unread = {sender: part for sender, (_, part) in parts.items()}
+    return Scan(messages, filled(missing), filled(unread))
 
 
 def search_all(

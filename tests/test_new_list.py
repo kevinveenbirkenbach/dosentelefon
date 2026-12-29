@@ -73,14 +73,14 @@ def test_mail_for_an_old_key_does_not_block_the_box(walle, robots, caplog):
 
 
 def test_a_role_taken_from_the_list_neither_sends_nor_reads(
-    walle, robots, operator, role_list
+    walle, robots, owner, role_list
 ):
     write(robots, "walle", TEXT, NOW)
     write(walle, "robots", TEXT, NOW)
     roles = {name: role for name, role in role_list.roles.items() if name != "walle"}
-    signed = sign_list(RoleList(8, roles), operator)
+    signed = sign_list(RoleList(8, roles), owner)
     robots, walle = (
-        replace(one, role_list=replace_list(one.folder, signed, operator.verify_key))
+        replace(one, role_list=replace_list(one.folder, signed, owner.verify_key))
         for one in (robots, walle)
     )
     assert read(robots, NOW)[0] == []
@@ -119,18 +119,16 @@ def test_a_waiting_message_to_a_role_taken_from_the_list_stays_here(
     assert carriers["first"].files == {}
 
 
-def test_a_list_with_a_lower_number_is_refused(walle, operator, role_list):
-    key = operator.verify_key
+def test_a_list_with_a_lower_number_is_refused(walle, owner, role_list):
+    key = owner.verify_key
     with pytest.raises(Refused, match="has the number 6, in use is 7"):
-        replace_list(
-            walle.folder, sign_list(RoleList(6, role_list.roles), operator), key
-        )
+        replace_list(walle.folder, sign_list(RoleList(6, role_list.roles), owner), key)
     with pytest.raises(Refused, match="has the number 7, in use is 7"):
-        replace_list(walle.folder, sign_list(RoleList(7, {}), operator), key)
-    with pytest.raises(Refused, match="operator"):
+        replace_list(walle.folder, sign_list(RoleList(7, {}), owner), key)
+    with pytest.raises(Refused, match="owner"):
         replace_list(
             walle.folder, sign_list(RoleList(8, {}), SigningKey.generate()), key
         )
     assert load_list(walle.folder, key) == role_list
-    replace_list(walle.folder, sign_list(RoleList(8, {}), operator), key)
+    replace_list(walle.folder, sign_list(RoleList(8, {}), owner), key)
     assert load_list(walle.folder, key).number == 8

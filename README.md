@@ -187,8 +187,9 @@ at least two, each on a line that starts with `- `.
 
 **For people** `read` shows hidden control characters as text, such as `\x1b`, so that a message
 cannot steer your terminal. It puts a bar before each line of a text. **For programs** `--json`
-keeps the exact text. An object has the `type` `message` or `gap`. A gap means that messages with
-these numbers are missing.
+keeps the exact text. An object has the `type` `message`, `gap` or `unread`. A gap means that
+messages with these numbers are missing. `unread` means that one call was not enough: confirm the
+newer messages and read again. Then these numbers come, or they show as a gap.
 
 Two calls at the same time do not disturb each other: the second one waits up to five minutes. Only a
 second `handle` is refused at once.
@@ -300,9 +301,11 @@ Send Ben a message as above. Within a minute it stands in `~/messages.jsonl`.
    first carrier of the recipient that takes it. Call `deliver` again when none did.
 2. `read` returns the messages that pass all checks, and the gaps in the numbers of each sender. The
    same message comes again until you call `confirm` for it. `confirm` also removes its file.
-   After a long pause one `read` brings the newest messages only. Confirm them and read again; until
-   then the older ones show as a gap. A gap closes when its messages arrive. It is also told no
-   longer once a confirmed message after it has expired.
+   After a long pause one `read` brings the newest 4 MiB of text of a sender only. Confirm them and
+   read again; until then the older ones show as a gap. `scan` returns the same and keeps apart what
+   is missing and what was not read yet. What a carrier that stops halfway did not give shows as a
+   gap. A gap closes when its messages arrive. It also closes when a later message was confirmed and
+   has expired.
 3. A refused message is written to the log `dosentelefon` with its reason, never with its text.
 4. `set_up` makes the folder of a device once. On a later start use `load_list` instead.
 5. `replace_list` takes a newer signed list and refuses an older one. Build the `Device` anew with the
@@ -423,8 +426,9 @@ as well before the next call.
 - **After a new key a gap can show that is none.** Numbers go on, but the memory starts from nothing.
   Mail for the old key can no longer be read; its files stay with the carrier until you delete them,
   in a postbox until `clean` does.
-- **A wrong clock.** A device whose clock runs ahead refuses messages as expired and does not send
-  its own waiting ones. Once they are a day over, it deletes both. One whose clock runs behind can take messages that have expired.
+- **A wrong clock.** A device whose clock runs ahead takes good messages for expired. It refuses
+  those that arrive and does not send its own waiting ones. A day after their end it deletes them.
+  A device whose clock runs behind can take messages that have expired.
 - **A device that does not get the new list goes on with the old one.** The expiry of each role
   limits this. The host of a postbox leaves mail signed with a key its list does not name among
   the 100 newest files of each sender, and removes older ones. So give the host the new list first.
