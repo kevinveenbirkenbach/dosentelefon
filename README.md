@@ -189,7 +189,8 @@ at least two, each on a line that starts with `- `.
 cannot steer your terminal. It puts a bar before each line of a text. **For programs** `--json`
 keeps the exact text. An object has the `type` `message`, `gap` or `unread`. A gap means that
 messages with these numbers are missing. `unread` means that one call was not enough: confirm the
-newer messages and read again. Then these numbers come, or they show as a gap.
+newer messages and read again. Then these numbers come, or they show as a gap. In a postbox all
+numbers that did not come are `unread` until one call was enough.
 
 Two calls at the same time do not disturb each other: the second one waits up to five minutes. Only a
 second `handle` is refused at once.
@@ -224,10 +225,11 @@ password file: `chmod 600 FILE`.
 | 2 | Wrong use: the call, the settings or a file it names is not right. Correct it first. |
 | 3 | Refused: a check said no, the disk took nothing, another call was busy for too long, or the program of `handle` failed. |
 | 4 | No new message. Only `read` and `handle` say so. `read` may still print a gap. |
-| 5 | A carrier is down. Check that its folder or server is there, then call again. A message waits until its time is over. |
+| 5 | A carrier is down, or `admit` had too little time. Check that its folder or server is there, then call again. A message waits until its time is over. |
 
 Any other code is a fault of the program or a signal that stopped it. The reason stands on standard error. `read` ends with 0
-when it has a message, even if another carrier is down.
+when it has a message, even if another carrier is down. `handle` ends with 5 then, also after it gave
+messages to your program. When the program failed too, it ends with 3.
 
 ## A program for each message
 
@@ -259,25 +261,22 @@ kind = "folder"
 path = "~/first/desk"
 ```
 
-Save a first program as `~/on-message`. It adds each message to a file that only your user can open:
+The first program is [`examples/on-message`](examples/on-message). It adds each message to
+`~/messages.jsonl`. Before that it takes the parcel of the message and saves it in the folder
+`~/parcels` under the sender and the ID of the message, see [Parcels](#parcels). When it cannot take the parcel,
+it writes nothing, and the message comes again.
 
-```sh
-#!/bin/sh
-umask 077
-cat >> "$HOME/messages.jsonl"
-```
+Only your user can open what the program makes. It keeps every text and every parcel in the clear
+until you delete it. A role that may write to you can send parcel after parcel, so watch the free
+space: on a full disk no message arrives any more. Is one of the two there already? Then close it for others with
+`chmod 600 ~/messages.jsonl` and `chmod 700 ~/parcels`.
 
-The file keeps every text in the clear until you delete it. Is it there already? Then close it for
-others with `chmod 600 ~/messages.jsonl`.
-
-This program saves no parcel. A message that brings one stays and comes again until a program
-takes it, see [Parcels](#parcels).
-
-Then start the timers:
+Copy the program and start the timers:
 
 ```bash
 cd ~
 chmod 600 ~/.config/dosentelefon/settings.toml
+cp -i dosentelefon/examples/on-message ~/on-message
 chmod u+x ~/on-message
 mkdir -p ~/.config/systemd/user
 cp dosentelefon/systemd/dosentelefon-* ~/.config/systemd/user/
@@ -291,7 +290,8 @@ Send Ben a message as above. Within a minute it stands in `~/messages.jsonl`.
   `~/.config/systemd/user/dosentelefon-handle.service` and run `systemctl --user daemon-reload`.
 - `journalctl --user -u 'dosentelefon-*'` shows what happened. systemd puts words of its own behind
   the exit codes, such as `NOTIMPLEMENTED` behind 3. They mean nothing here.
-- `systemctl --user --failed` names `dosentelefon-deliver` while messages cannot be handed over.
+- `systemctl --user --failed` names `dosentelefon-deliver` while messages cannot be handed over, and
+  `dosentelefon-handle` while messages cannot be fetched or your program fails.
 - `loginctl enable-linger` lets the timers run while you are logged out.
 - `systemctl --user disable --now dosentelefon-deliver.timer dosentelefon-handle.timer` stops them.
 
@@ -330,8 +330,8 @@ With the first two each pair of roles has one folder, named after both in the or
 create it and share it with these two only. The library never creates it, so that a disk that is not
 there does not swallow a message. Make it a real folder: a link in its place is followed.
 
-Your own carrier is any object with `clears`, `put`, `list`, `fetch`, `search` and `remove`, as
-`dosentelefon.carrier` describes them. `put`, `list` and `remove` raise `CarrierDown` when the store
+Your own carrier is any object with `clears`, `removes`, `put`, `list`, `fetch`, `search` and `remove`,
+as `dosentelefon.carrier` describes them. `put`, `list` and `remove` raise `CarrierDown` when the store
 fails. `fetch` and `search` raise `Refused` for a file they cannot give, or its kind `NotGiven` when
 the file may be good and the store failed, and `CarrierDown` when nothing answers.
 
@@ -371,6 +371,12 @@ password_file = "cloud.password"
 The host calls `admit` and `clean` again and again, for example with a timer. The links have the
 form `https://cloud.example/public.php/dav/files/TOKEN`, which Nextcloud knows from version 29 on.
 Take an empty folder: the first `invite` marks it as a postbox, and `clean` empties no other one.
+`clean` compares the clock of your computer with the one of the server and tells when they are over
+five minutes apart. A file goes for its age or for a date in the future only when both clocks say so.
+When the server names no time, your clock alone tells the age, and files dated in the future stay.
+
+`admit` takes in guests for one minute at most, and then hands out lists for one minute at most.
+When that was not enough, it ends with 5, and the next call goes on.
 When `join` ends before the host has answered, call it again with the same folder.
 
 - **Hand an invitation over in secret.** Whoever holds it can join as this role. It counts once, and
@@ -399,7 +405,9 @@ echo "The finished work" | dosentelefon send host --settings FILE --kind parcel 
 
 The text that arrives begins with a line that names the hash and the size of the file. `take SENDER
 ID NEWFILE` opens the parcel, checks both and saves it; it needs a message that `read` or `handle` has
-shown on this device. `confirm` then removes message and parcel. A program started by `handle` calls
+shown on this device. When the sender has put another message in its place since, `take` says no: call
+`read` again. `confirm` then removes message and parcel. When another message lies in their place by
+then, it stays, and the next `read` refuses it and says so. A program started by `handle` calls
 `take` itself, or `confirm` when it does not want the parcel. If it ends with 0 without doing either,
 the message is not confirmed and comes again. A call of `take` that was stopped can be made again
 with the same name. Treat the file as you treat any file of a stranger.
@@ -432,8 +440,9 @@ as well before the next call.
 - **A device that does not get the new list goes on with the old one.** The expiry of each role
   limits this. The host of a postbox leaves mail signed with a key its list does not name among
   the 100 newest files of each sender, and removes older ones. So give the host the new list first.
-- **The folder of a device holds waiting messages in the clear.** Only your user can open it. One
-  program at a time may use it. The command waits for its turn by itself.
+- **The folder of a device holds waiting messages in the clear.** Of a message you have read it
+  keeps the sha256 of the text until a day after the message expired. Only your user can open the
+  folder. One program at a time may use it. The command waits for its turn by itself.
 - **Private keys are yours to keep.** The library never writes them anywhere. Only `keys new` writes
   one, into the file you name, and `join`, into `role.key` in the new folder.
 

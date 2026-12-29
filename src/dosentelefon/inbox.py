@@ -19,6 +19,7 @@ from dosentelefon.envelope import (
     MOST_NUMBER,
     Message,
     check_time,
+    digest_of,
     unseal,
 )
 from dosentelefon.errors import CarrierDown, NotGiven, Refused, Spoiled, Unsigned
@@ -194,7 +195,8 @@ def keep_newest(
     """
     size = 0
     for name, message in messages:
-        found.setdefault((sender, message.id), message)
+        if found.setdefault((sender, message.id), message) != message:
+            LOG.warning("%s used the id %s for several messages", sender, message.id)
         size += len(message.text)
         if size > MOST_TEXT:
             return name
@@ -300,29 +302,61 @@ def search_all(
     raise kind(f"no carrier gave the file {name}")
 
 
-def open_same(device: Device, wanted: Message, sealed: bytes, now: int) -> Message:
+def known_digest(message: Message, digest: str | None) -> str | None:
     """
-    Raises: Spoiled for another message under this name, for anybody can copy one
+    Args:
+        message: one whose text may be gone
+        digest: the sha256 of the text that is gone
+    Returns:
+        the sha256 of its text, None when nobody kept either
+    """
+    return digest or (digest_of(message.text) if message.text else None)
+
+
+def is_same(message: Message, wanted: Message, digest: str | None) -> bool:
+    """
+    Args:
+        wanted: one whose text may be gone
+        digest: the sha256 of its text, None when nobody kept it
+    """
+    same_text = digest in (None, digest_of(message.text))
+    return same_text and replace(message, text="") == replace(wanted, text="")
+
+
+def open_same(
+    device: Device, wanted: Message, digest: str | None, sealed: bytes, now: int
+) -> Message:
+    """
+    Raises:
+        Spoiled for a copy of a message that belongs under another name
+        Refused for another message that the sender wrote for this name; read shows it
     """
     message = open_message(device, wanted.sender, sealed, now)
-    if replace(message, text="") != replace(wanted, text=""):
-        raise Spoiled("this is another message")
+    key = device.key.verify_key
+    if file_name(message, key) != file_name(wanted, key):
+        raise Spoiled("this is a copy of another message")
+    if not is_same(message, wanted, digest):
+        raise Refused("this is another message than the one before; read again")
     return message
 
 
-def read_again(device: Device, message: Message, now: int) -> Message:
+def read_again(
+    device: Device, message: Message, now: int, digest: str | None = None
+) -> Message:
     """
     Args:
         message: one that read returned, whose text may be gone
+        digest: the sha256 of the text that is gone; without it any text will do
     Returns:
         the same one with its text
     """
+    digest = known_digest(message, digest)
     box = box_of(message.sender, message.recipient)
     found = search_all(
         device,
         box,
         file_name(message, device.key.verify_key),
-        lambda sealed: open_same(device, message, sealed, now),
+        lambda sealed: open_same(device, message, digest, sealed, now),
         now,
     )
     check_time(found, now)
@@ -343,17 +377,54 @@ def open_parcel(device: Device, message: Message, now: int) -> bytes:
     )
 
 
-def confirm(device: Device, message: Message, now: int) -> None:
+def is_replaced(
+    device: Device, carrier: Carrier, message: Message, digest: str, now: int
+) -> bool:
+    """
+    Returns:
+        whether another message lies in the place of this one, or nobody can tell now;
+        it stays then, and the next read refuses it and says so
+    """
+    box = box_of(message.sender, message.recipient)
+    name = file_name(message, device.key.verify_key)
+
+    def opens(sealed: bytes) -> Message:
+        found = open_message(device, message.sender, sealed, now)
+        belongs = file_name(found, device.key.verify_key) == name
+        if is_same(found, message, digest) or not belongs:
+            raise Refused("this may go")
+        return found
+
+    try:
+        carrier.search(box, name, opens)
+    except (CarrierDown, NotGiven) as reason:
+        LOG.warning("%s stays in %s: %s", name, box, reason)
+    except Refused:
+        return False
+    else:
+        LOG.warning("%s stays in %s: another message took its place", name, box)
+    return True
+
+
+def confirm(
+    device: Device, message: Message, now: int, digest: str | None = None
+) -> None:
     """
     Args:
         device: the one, with the same list, that read was called with
-        message: one that read returned and that has been dealt with
+        message: one that read returned and that has been dealt with; its text may be
+            gone
+        digest: the sha256 of the text that is gone; without it any text goes
     """
+    digest = known_digest(message, digest)
     me = own_role(device, now)
+    carriers = [(one, one.removes) for _, one in carriers_of(device, me)]
     seen = json.loads((device.folder / "seen").read_bytes())
     known = known_from(seen, device, message.sender)
     known["ids"][message.id] = [message.number, message.expiry]
     forget_expired(known, message.time)
     write_whole(device.folder / "seen", json.dumps(seen).encode())
-    for _, carrier in carriers_of(device, me):
-        drop_all(device, carrier, message)
+    for carrier, removes in carriers:
+        looks = digest and removes
+        if not looks or not is_replaced(device, carrier, message, digest, now):
+            drop_all(device, carrier, message)

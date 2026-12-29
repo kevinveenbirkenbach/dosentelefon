@@ -11,9 +11,12 @@ class Carrier(Protocol):
     """
     Args:
         clears: whether read removes a file that can never become a message
+        removes: whether remove does anything, which it does not for a guest who may
+            only read
     """
 
     clears: bool
+    removes: bool
 
     def put(self, box: str, name: str, data: bytes) -> None: ...
 

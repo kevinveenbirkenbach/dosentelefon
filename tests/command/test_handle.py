@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from dosentelefon import inbox
+from dosentelefon.carriers.folder import FolderCarrier
 from dosentelefon.command import handle as command_handle
 from dosentelefon.command import post
 from dosentelefon.command.handle import Handler, Stop, name_of, next_round, run_program
@@ -20,7 +21,7 @@ from dosentelefon.command.main import time_limit
 from dosentelefon.command.post import Found
 from dosentelefon.command.settings import load_settings
 from dosentelefon.envelope import Message
-from dosentelefon.errors import CarrierDown, Refused
+from dosentelefon.errors import CarrierDown, NotGiven, Refused
 from tests.command._home import SCRIPT, finish, start, words_of
 
 PROGRAMS = Path(__file__).with_name("programs")
@@ -88,24 +89,6 @@ def test_a_program_takes_the_parcel_of_its_message(home, diary, tmp_path, monkey
     assert done.code == 0, done.err
     assert [path.read_bytes() for path in saved.iterdir()] == [work.read_bytes()]
     assert handle_with(home, 60, "_take.py").code == 4
-
-
-def test_a_parcel_that_expires_in_the_hand_is_not_called_done(
-    home, tmp_path, monkeypatch, capsys
-):
-    work = tmp_path / "work.zip"
-    work.write_bytes(b"the work")
-    words = ("--kind", "parcel", "--lives", "1d", "--parcel", work)
-    home.run("anna", "send", "ben", *words, text="done")
-    home.run("anna", "deliver")
-    settings = load_settings(home.folder / "ben.toml")
-    [message] = post.look(settings).messages
-    monkeypatch.setattr(command_handle, "run_program", lambda *_: "")
-    monkeypatch.setattr(command_handle, "seconds_now", lambda: message.expiry)
-    assert Handler(settings, "true", 60)._hand_over(message)
-    told = capsys.readouterr().err
-    assert "its parcel was not taken" in told
-    assert "is done" not in told
 
 
 def stopped(*_):
@@ -195,20 +178,6 @@ def test_an_id_used_again_takes_no_other_message_away(home):
     assert home.read("ben") == []
 
 
-def test_a_parcel_counts_as_taken_for_its_own_message_only(home):
-    send_all(home, "one")
-    settings = load_settings(home.folder / "ben.toml")
-    [message] = post.look(settings).messages
-    other, now = replace(message, number=message.number + 1), post.seconds_now()
-    with post.open_device(settings) as device:
-        post.note_taken(device, message.sender, message.id)
-        post.remember(device, [message], now)
-    assert post.was_taken(settings, message)
-    with post.open_device(settings) as device:
-        post.remember(device, [other], now)
-    assert not post.was_taken(settings, other)
-
-
 def test_a_message_whose_sender_loses_the_right_meanwhile_is_not_given(home, diary):
     send_all(home, "sleep", "next")
     signed = home.sign(anna={"may_write_to": "[]"})
@@ -235,7 +204,7 @@ def test_a_carrier_that_goes_down_takes_no_message_out_of_the_hand(
         return real(*arguments)
 
     monkeypatch.setattr(command_handle, "run_program", stop_and_run)
-    assert handler.run() == 0
+    assert handler.run() == 5
     assert texts_in(diary) == ["one", "two", "three"]
 
 
@@ -254,14 +223,17 @@ def test_a_message_that_expires_while_it_waits_is_not_handed_out(home, diary):
     assert texts_in(diary) == ["sleep"]
 
 
-def test_a_message_that_expires_behind_another_call_is_told(home, monkeypatch, capsys):
+@pytest.mark.parametrize("sender", ["anna", "carl"])
+def test_a_message_that_expires_behind_another_call_is_told(
+    home, monkeypatch, capsys, sender
+):
     @contextmanager
     def open_late(settings):
         with real(settings) as device:
             clock[0] = late.expiry
             yield device
 
-    late, real = message("anna", 1), command_handle.open_device
+    late, real = message(sender, 1), command_handle.open_device
     clock = [late.expiry - 1]
     monkeypatch.setattr(command_handle, "open_device", open_late)
     monkeypatch.setattr(command_handle, "seconds_now", lambda: clock[0])
@@ -402,6 +374,7 @@ def no_disk(monkeypatch):
     clock = [1000.0]
     monkeypatch.setattr(command_handle, "monotonic", lambda: clock[0])
     monkeypatch.setattr(command_handle, "why_over", lambda *_: "")
+    monkeypatch.setattr(command_handle, "what_becomes_of", lambda *_: "comes again")
     monkeypatch.setattr(command_handle, "take_as_done", lambda *_: None)
     return clock
 
@@ -426,6 +399,37 @@ def test_a_sender_that_never_stops_does_not_keep_others_waiting(no_disk, monkeyp
     assert "carl" in given[:2]
     assert given.count("carl") == 2
     assert "carl" in given[60:70]
+
+
+@pytest.mark.usefixtures("no_disk")
+@pytest.mark.parametrize(
+    ("whole", "code"),
+    [((False, False), 5), ((True, False), 5), ((False, True), 0), ((True, True), 0)],
+)
+def test_the_code_says_whether_every_box_was_read_at_last(monkeypatch, whole, code):
+    looks = iter(zip(([message("anna", 1)], []), whole, strict=True))
+
+    def look(_):
+        messages, complete = next(looks)
+        return Found(messages, {}, complete)
+
+    monkeypatch.setattr(command_handle, "look", look)
+    monkeypatch.setattr(command_handle, "run_program", lambda *_: "")
+    assert Handler(None, "program", 1).run() == code
+
+
+def test_a_file_that_a_later_look_gets_is_no_outage(home, diary, monkeypatch):
+    send_all(home, "one", "two")
+    real = FolderCarrier.fetch
+
+    def fail_once(*_):
+        monkeypatch.setattr(FolderCarrier, "fetch", real)
+        raise NotGiven("the disk is slow")
+
+    monkeypatch.setattr(FolderCarrier, "fetch", fail_once)
+    settings = load_settings(home.folder / "ben.toml")
+    assert Handler(settings, PROGRAMS / "_diary.py", 60).run() == 0
+    assert texts_in(diary) == ["one", "two"]
 
 
 def test_a_message_that_hangs_leaves_most_of_the_time_to_others(no_disk, monkeypatch):

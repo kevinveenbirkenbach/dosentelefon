@@ -18,6 +18,7 @@ from tests.command._home import SCRIPT, finish, start, write_table
 
 PROGRAM = Path(__file__).with_name("programs") / "_busy.py"
 UNITS = Path(__file__).parents[2] / "systemd"
+EXAMPLE = Path(__file__).parents[2] / "examples" / "on-message"
 STEPS = ("ExecStartPre", "ExecStart")
 
 
@@ -186,6 +187,48 @@ def timers(home, tmp_path):
     }
     write_table(places[1] / "settings.toml", tables)
     return Timers(user_home)
+
+
+def test_the_first_program_ends_each_parcel_and_writes_it_down_once(
+    home, timers, tmp_path, monkeypatch
+):
+    user_home, work = tmp_path / "user", tmp_path / "work.zip"
+    monkeypatch.setenv("HOME", str(user_home))
+    (user_home / "on-message").unlink()
+    (user_home / "on-message").symlink_to(EXAMPLE)
+    work.write_bytes(b"the work")
+    words = ("--kind", "parcel", "--lives", "1d", "--parcel", work)
+    id = home.run("anna", "send", "ben", *words, text="done").out.strip()
+    home.write("anna", "Hello Ben")
+    home.run("anna", "deliver")
+    ring_until(timers, lambda: home.run("ben", "read").code == 4)
+    diary = user_home / "messages.jsonl"
+    told = [json.loads(line) for line in diary.read_text().splitlines()]
+    assert [one["id"] for one in told][:1] == [id]
+    assert [one["text"] for one in told][1:] == ["Hello Ben"]
+    [saved] = (user_home / "parcels").iterdir()
+    assert (saved.name, saved.read_bytes()) == (f"anna-{id}", b"the work")
+    assert not (diary.stat().st_mode | saved.parent.stat().st_mode) & 0o077
+
+
+@pytest.mark.usefixtures("timers")
+def test_the_first_program_writes_nothing_down_while_the_parcel_is_not_there(
+    home, tmp_path, monkeypatch
+):
+    user_home, work = tmp_path / "user", tmp_path / "work.zip"
+    monkeypatch.setenv("HOME", str(user_home))
+    work.write_bytes(b"the work")
+    words = ("--kind", "parcel", "--lives", "1d", "--parcel", work)
+    home.run("anna", "send", "ben", *words, text="done")
+    home.run("anna", "deliver")
+    [parcel] = home.box.glob("parcel--*")
+    away = parcel.rename(tmp_path / "away")
+    call = home.words("ben", "handle", "--seconds", 60, EXAMPLE)
+    assert finish(start(*call)).code == 3
+    assert not (user_home / "messages.jsonl").exists()
+    away.rename(parcel)
+    assert finish(start(*call)).code == 0
+    assert len((user_home / "messages.jsonl").read_text().splitlines()) == 1
 
 
 def test_an_answer_leaves_while_a_program_still_works(

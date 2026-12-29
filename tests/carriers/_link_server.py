@@ -49,3 +49,7 @@ def make_link_server(root):
     server = ThreadingHTTPServer(("127.0.0.1", 0), LinkHandler)
     server.root, server.broken, server.locked = root, set(), set()
     return server
+
+
+def names_in(server):
+    return sorted(path.name for path in server.root.iterdir())

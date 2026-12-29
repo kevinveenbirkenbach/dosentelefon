@@ -28,7 +28,7 @@ from dosentelefon.command.terminal import say
 from dosentelefon.device import own_role
 from dosentelefon.envelope import Message
 from dosentelefon.errors import Refused
-from dosentelefon.inbox import Stretches, known_from
+from dosentelefon.inbox import Stretches, confirmed_from
 from dosentelefon.parcel import KIND
 from dosentelefon.roles import check_right
 
@@ -120,14 +120,25 @@ def why_over(settings: Settings, message: Message) -> str:
     """
     with open_device(settings) as device:
         now = seconds_now()
+        seen = json.loads((device.folder / "seen").read_bytes())
+        confirmed = message.id in confirmed_from(seen, message.sender)
         if message.expiry <= now:
-            return "has expired before its turn came"
+            return CONFIRMED if confirmed else "has expired before its turn came"
         own_role(device, now)
         check_right(device.role_list, message.sender, device.role, now)
         shown_facts(device, message.sender, message.id)
-        seen = json.loads((device.folder / "seen").read_bytes())
-        known = known_from(seen, device, message.sender)
-    return CONFIRMED if message.id in known["ids"] else ""
+    return CONFIRMED if confirmed else ""
+
+
+def what_becomes_of(settings: Settings, message: Message) -> str:
+    """
+    Args:
+        message: one that the program had in hand; nothing here waits for another call
+    """
+    seen = json.loads((settings.folder / "seen").read_bytes())
+    if message.id in confirmed_from(seen, message.sender):
+        return CONFIRMED
+    return "has expired" if message.expiry <= seconds_now() else "comes again"
 
 
 def has_left(settings: Settings, message: Message) -> bool:
@@ -154,6 +165,7 @@ class Handler:
         self._due = defaultdict(float)
         self._failed = set()
         self._told = ({}, {})
+        self._complete = False
         self.stop = Stop()
 
     def _hand_over(self, message: Message) -> bool:
@@ -164,7 +176,8 @@ class Handler:
         data = f"{as_json(message)}\n".encode()
         reason = run_program(self._program, data, self._seconds, self.stop)
         if reason:
-            say(f"{self._program} {reason}, so {name} comes again")
+            then = what_becomes_of(self._settings, message)
+            say(f"{self._program} {reason}; {name} {then}")
             return False
         try:
             left = has_left(self._settings, message)
@@ -176,8 +189,10 @@ class Handler:
                 return False
             take_as_done(self._settings, message)
         except (OSError, Refused) as error:
-            say(f"{name} was taken but not confirmed, so it may come again: {error}")
-            return False
+            confirmed = what_becomes_of(self._settings, message) == CONFIRMED
+            then = CONFIRMED if confirmed else "was not confirmed and may come again"
+            say(f"{name} was taken and {then}: {error}")
+            return confirmed
         say(f"{name} is done")
         return True
 
@@ -217,6 +232,7 @@ class Handler:
 
     def _look(self) -> Found:
         found = look(self._settings)
+        self._complete = found.complete
         if found.messages and (found.gaps, found.unread) != self._told:
             self._told = (found.gaps, found.unread)
             tell_stretches("missing", found.gaps)
@@ -244,7 +260,9 @@ class Handler:
             messages = self._give_round(messages)
             if monotonic() - looked >= LOOK or not self._has_new(messages):
                 messages, looked = self._look_again(messages), monotonic()
-        return Code.REFUSED if self._failed else code_of(first)
+        if self._failed:
+            return Code.REFUSED
+        return code_of(first) if self._complete else Code.CARRIER_DOWN
 
 
 def tell_stretches(what: str, stretches_of: dict[str, Stretches]) -> None:

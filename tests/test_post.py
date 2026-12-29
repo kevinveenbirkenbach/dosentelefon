@@ -25,6 +25,16 @@ def test_a_message_comes_again_until_it_is_confirmed(walle, robots, carriers):
     assert carriers["first"].files == {}
 
 
+def test_a_carrier_without_removes_fails_before_anything_is_confirmed(
+    walle, robots, carriers
+):
+    sent = write(walle, "robots", TEXT, NOW)
+    del carriers["first"].removes
+    with pytest.raises(AttributeError):
+        confirm(robots, sent, NOW)
+    assert read(robots, NOW)[0] == [sent]
+
+
 def test_a_message_seen_before_is_refused(walle, robots, carriers, caplog):
     sent = write(walle, "robots", TEXT, NOW)
     stored = dict(carriers["first"].files)
@@ -32,6 +42,17 @@ def test_a_message_seen_before_is_refused(walle, robots, carriers, caplog):
     carriers["first"].files.update(stored)
     assert read(robots, NOW)[0] == []
     assert "the id was seen before" in caplog.text
+
+
+def test_a_copy_of_another_message_in_its_place_goes_with_a_message(
+    walle, robots, carriers
+):
+    first, other = (write(walle, "robots", text, NOW) for text in ("one", "two"))
+    files, key = carriers["first"].files, robots.key.verify_key
+    names = [(BOX, file_name(one, key)) for one in (first, other)]
+    files[names[0]] = files[names[1]]
+    confirm(robots, first, NOW)
+    assert list(files) == names[1:]
 
 
 def test_an_id_another_sender_used_takes_no_message_away(

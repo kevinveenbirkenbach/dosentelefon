@@ -165,6 +165,21 @@ def test_a_second_carrier_with_the_same_messages_brings_no_older_ones(
     assert scan(robots, NOW) == Scan(sent[3:], {}, {"walle": [(1, 3)]})
 
 
+def test_a_message_is_no_copy_of_one_with_another_text_and_is_told(
+    walle, robots, carriers, caplog
+):
+    sent = write(walle, "robots", TEXT, NOW)
+    key = robots.key.verify_key
+    carriers["second"].files.update(carriers["first"].files)
+    assert read(robots, NOW)[0] == [sent]
+    assert sent.id not in caplog.text
+    sealed = seal(replace(sent, text="the soup is off"), walle.key, key)
+    carriers["second"].files[BOX, file_name(sent, key)] = sealed
+    assert read(robots, NOW)[0] == [sent]
+    assert sent.id in caplog.text
+    assert "soup" not in caplog.text
+
+
 def test_of_two_messages_with_one_id_the_newer_comes_and_the_other_is_told(
     walle, robots, carriers
 ):

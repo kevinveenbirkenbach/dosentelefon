@@ -1,4 +1,6 @@
 import json
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -7,8 +9,9 @@ from dosentelefon.carriers.postbox import PostboxCarrier
 from dosentelefon.command import joining
 from dosentelefon.command.settings import WatchedCarrier
 from dosentelefon.errors import CarrierDown, Refused
+from tests.carriers._host import admit_when_asked
+from tests.carriers._link_server import LinkHandler
 from tests.command._home import finish
-from tests.command._host import admit_when_asked
 
 
 def test_the_word_counts_once_and_only_for_its_role(host):
@@ -168,13 +171,56 @@ def test_admit_ends_in_time_and_goes_on_the_next_time(host, monkeypatch):
     asked = SimpleNamespace(settings=host.settings, key=host.owner)
     with monkeypatch.context() as short:
         short.setattr(joining, "TURN", -1)
-        assert joining.admit(asked) == 4
+        assert joining.admit(asked) == 5
+    assert joining.admit(asked) == 0
+
+
+def test_admit_that_gave_one_list_only_in_time_says_so(host, monkeypatch, capsys):
+    for name in ("one", "two"):
+        path, _ = host.invite(f"{name}.json")
+        assert finish(host.join(path, name, 1)).code == 3
+
+    def give_until_the_end(*words):
+        real(*words)
+        clock[0] += joining.TURN + 1
+
+    asked = SimpleNamespace(settings=host.settings, key=host.owner)
+    real, clock = joining.joining.give_list, [0]
+    with monkeypatch.context() as slow:
+        slow.setattr(joining.joining, "give_list", give_until_the_end)
+        late = SimpleNamespace(monotonic=lambda: time.monotonic() + clock[0])
+        slow.setattr(joining, "time", late)
+        assert joining.admit(asked) == 5
+        told = capsys.readouterr()
+        assert told.out.count(" joined") == 1
+        assert "call it again" in told.err
+    assert joining.admit(asked) == 0
+
+
+@pytest.mark.parametrize("method", ["GET", "PUT"])
+def test_admit_ends_in_time_while_the_server_is_silent(host, monkeypatch, method):
+    def silent(handler, *words):
+        if handler.command == method:
+            leave.wait(60)
+        real(handler, *words)
+
+    path, _ = host.invite("one.json")
+    assert finish(host.join(path, "one", 1)).code == 3
+    asked = SimpleNamespace(settings=host.settings, key=host.owner)
+    leave, real, begin = threading.Event(), LinkHandler.answer, time.monotonic()
+    with monkeypatch.context() as short:
+        short.setattr(joining, "TURN", 2)
+        short.setattr(LinkHandler, "answer", silent)
+        assert joining.admit(asked) == 5
+        assert time.monotonic() - begin < 12
+        leave.set()
     assert joining.admit(asked) == 0
 
 
 def test_a_postbox_that_stalled_once_is_asked_again(monkeypatch):
     class Slow:
         clears = False
+        removes = True
         turns = iter([CarrierDown("no answer"), None])
 
         def search(self, *_):

@@ -1,7 +1,9 @@
 import socket
+import ssl
 import struct
 import threading
 import time
+from math import inf
 from types import SimpleNamespace
 
 import pytest
@@ -65,12 +67,43 @@ def test_a_wrong_password_counts_as_down_and_is_not_shown(webdav_place):
     assert "a-wrong-one" not in str(caught.value) + repr(carrier)
 
 
-def test_a_switched_off_server_counts_as_down():
+@pytest.mark.parametrize("lookup", [0, 5])
+def test_a_slow_lookup_and_many_silent_addresses_end_in_time(monkeypatch, lookup):
+    def look_up(*_, **__):
+        time.sleep(lookup)
+        return [address] * 4
+
+    with socket.create_server(("127.0.0.1", 0), backlog=0) as listener:
+        place = listener.getsockname()
+        address = (socket.AF_INET, socket.SOCK_STREAM, 6, "", place)
+        carrier = WebdavCarrier(f"http://127.0.0.1:{place[1]}/dav", USER, PASSWORD)
+        full = [socket.socket() for _ in range(3)]
+        for one in full:
+            one.setblocking(False)
+            one.connect_ex(place)
+        monkeypatch.setattr(socket, "getaddrinfo", look_up)
+        begin = time.monotonic()
+        with pytest.raises(CarrierDown):
+            carrier.until(begin + 2).list("robots-walle", "robots-", "robots-~")
+        assert 1 < time.monotonic() - begin < 4
+        for one in full:
+            one.close()
+
+
+def test_a_server_is_not_asked_once_the_time_is_over(webdav_place):
+    late = webdav_place.carrier.until(time.monotonic())
+    with pytest.raises(CarrierDown, match="time is over"):
+        late.put("robots-walle", "robots-1", b"one")
+    assert not list((webdav_place.root).iterdir())
+
+
+@pytest.mark.parametrize("end", [inf, time.monotonic() + 3600])
+def test_a_switched_off_server_counts_as_down(end):
     with socket.create_server(("127.0.0.1", 0)) as listener:
         port = listener.getsockname()[1]
     carrier = WebdavCarrier(f"http://127.0.0.1:{port}/dav", USER, PASSWORD)
     with pytest.raises(CarrierDown, match="ConnectionRefusedError"):
-        carrier.put("robots-walle", "robots-1", b"one")
+        carrier.until(end).put("robots-walle", "robots-1", b"one")
 
 
 def test_the_login_does_not_follow_a_redirect(hostile):
@@ -327,3 +360,17 @@ def test_a_listing_without_a_length_that_stalls_is_not_taken_as_whole(
     head = HEAD % b"207 Multi-Status" + b"\r\n<href>/dav/robots-walle/</href>"
     with pytest.raises(CarrierDown, match="too slow|no answer"):
         hostile([head, *[b" "] * 40], 0.05).list("robots-walle", "robots-", "robots-~")
+
+
+def test_a_connection_that_is_cut_never_sends_in_the_clear():
+    near, far = socket.socketpair()
+    with (
+        far,
+        ssl.create_default_context().wrap_socket(
+            near, do_handshake_on_connect=False, server_hostname="cloud.example.org"
+        ) as connection,
+    ):
+        webdav.cut(connection)
+        assert far.recv(1) == b""
+        with pytest.raises(OSError):
+            connection.unwrap()
