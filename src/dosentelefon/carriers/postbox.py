@@ -117,10 +117,23 @@ class PostboxCarrier:
     def until(self, end: float) -> "PostboxCarrier":
         """
         Args:
-            end: by time.monotonic, when also a call that is under way ends
+            end: by time.monotonic, when also a call that is under way ends; the last
+                list will do until then
         """
         adds, reads = self._adds.until(end), self._reads.until(end)
-        return PostboxCarrier(adds, reads, self.clears)
+        limited = PostboxCarrier(adds, reads, self.clears)
+        if self._until:
+            limited._held, limited._until = self._held, end
+        return limited
+
+    def list_all(self, end: float) -> None:
+        """
+        Args:
+            end: by time.monotonic, how long the server may be silent
+        """
+        reads = self._reads.until(end).patient()
+        patient = PostboxCarrier(self._adds, reads, self.clears)
+        self._held, self._until = patient._all(), patient._until
 
     def _all(self, seen: bool = False) -> list[Flat]:
         """

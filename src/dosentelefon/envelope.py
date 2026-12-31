@@ -69,6 +69,22 @@ def most_in(name: str) -> int:
     return MOST_SEALED if name.startswith(START) else MOST_BYTES
 
 
+def check_size(data: bytes, most: int) -> bytes:
+    """
+    Args:
+        data: what a carrier read of a file, one byte more than most at most
+        most: as most_in gives it
+    Returns:
+        the same data
+    Raises:
+        Spoiled for more than most
+    """
+    if len(data) > most:
+        size = "64 KiB" if most == MOST_BYTES else "64 MiB"
+        raise Spoiled(f"the file is over {size}")
+    return data
+
+
 def digest_of(text: str) -> str:
     return sha256(text.encode()).hexdigest()
 

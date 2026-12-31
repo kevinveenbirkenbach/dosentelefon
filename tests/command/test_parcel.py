@@ -208,19 +208,56 @@ def test_a_parcel_under_the_id_of_another_one_is_shown_before_it_is_taken(home):
 def test_what_the_version_before_has_shown_can_be_taken_and_confirmed(home):
     send_parcel(home, b"one")
     [message] = home.read("ben")
-    path, saved = home.folder / "ben" / "shown", home.folder / "saved"
-    shown = json.loads(path.read_bytes())
-    [facts] = shown.values()
-    path.write_text(json.dumps({mark: facts_before(facts) for mark in shown}))
+    saved = home.folder / "saved"
+    show_as_before(home)
     assert home.run("ben", "take", "anna", message["id"], saved).code == 0
     assert saved.read_bytes() == b"one"
     assert home.run("ben", "confirm", "anna", message["id"]).code == 0
     assert home.run("ben", "read").code == 4
 
 
+def show_as_before(home):
+    """
+    Args:
+        home: one whose ben has seen one message, which stands there as the version
+            before would have kept it
+    """
+    path = home.folder / "ben" / "shown"
+    shown = json.loads(path.read_bytes())
+    [facts] = shown.values()
+    path.write_text(json.dumps({mark: facts_before(facts) for mark in shown}))
+
+
 def facts_before(facts):
     names = ("version", "id", "sender", "recipient", "kind", "number", "time", "expiry")
     return {name: facts[name] for name in names}
+
+
+def test_a_parcel_the_version_before_has_shown_is_handed_out_once_after_take(
+    home, monkeypatch
+):
+    given = []
+    ben, first = send_and_show(home)
+    show_as_before(home)
+    saved = home.folder / "saved"
+    assert home.run("ben", "take", "anna", first.id, saved).code == 0
+    assert [one["id"] for one in home.read("ben")] == [first.id]
+    monkeypatch.setattr(
+        command_handle, "run_program", lambda _, data, *__: given.append(data)
+    )
+    assert Handler(ben, "true", 60).run() == 0
+    assert len(given) == 1
+    assert home.run("ben", "read").code == 4
+
+
+def test_a_parcel_the_version_before_has_shown_counts_as_taken_for_its_text_only(home):
+    ben, first = send_and_show(home)
+    show_as_before(home)
+    saved = home.folder / "saved"
+    assert home.run("ben", "take", "anna", first.id, saved).code == 0
+    swap(home, ben, first, text=SECOND)
+    [second] = post.look(ben).messages
+    assert not post.was_taken(ben, second)
 
 
 def test_a_message_that_does_not_open_now_stays_for_the_next_read(cloud_home):

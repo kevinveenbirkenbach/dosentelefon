@@ -3,5 +3,5 @@ Description=Give new messages to a program with dosentelefon
 
 [Service]
 Type=oneshot
-ExecStart=%h/venv/bin/dosentelefon handle --settings %h/.config/dosentelefon/settings.toml --seconds 300 %h/on-message
+ExecStart=%h/venv/bin/dosentelefon handle --settings %h/.config/dosentelefon/settings.toml --seconds 1500 %h/on-message
 SuccessExitStatus=4

@@ -69,25 +69,25 @@ def test_a_wrong_password_counts_as_down_and_is_not_shown(webdav_place):
 
 @pytest.mark.parametrize("lookup", [0, 5])
 def test_a_slow_lookup_and_many_silent_addresses_end_in_time(monkeypatch, lookup):
+    class Silent(socket.socket):
+        def connect(self, _):
+            over.wait(self.gettimeout())
+            raise TimeoutError
+
     def look_up(*_, **__):
-        time.sleep(lookup)
+        over.wait(lookup)
         return [address] * 4
 
-    with socket.create_server(("127.0.0.1", 0), backlog=0) as listener:
-        place = listener.getsockname()
-        address = (socket.AF_INET, socket.SOCK_STREAM, 6, "", place)
-        carrier = WebdavCarrier(f"http://127.0.0.1:{place[1]}/dav", USER, PASSWORD)
-        full = [socket.socket() for _ in range(3)]
-        for one in full:
-            one.setblocking(False)
-            one.connect_ex(place)
-        monkeypatch.setattr(socket, "getaddrinfo", look_up)
-        begin = time.monotonic()
-        with pytest.raises(CarrierDown):
-            carrier.until(begin + 2).list("robots-walle", "robots-", "robots-~")
-        assert 1 < time.monotonic() - begin < 4
-        for one in full:
-            one.close()
+    over = threading.Event()
+    address = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 1))
+    carrier = WebdavCarrier("http://127.0.0.1:1/dav", USER, PASSWORD)
+    monkeypatch.setattr(socket, "socket", Silent)
+    monkeypatch.setattr(socket, "getaddrinfo", look_up)
+    begin = time.monotonic()
+    with pytest.raises(CarrierDown):
+        carrier.until(begin + 2).list("robots-walle", "robots-", "robots-~")
+    assert 1 < time.monotonic() - begin < 4
+    over.set()
 
 
 def test_a_server_is_not_asked_once_the_time_is_over(webdav_place):

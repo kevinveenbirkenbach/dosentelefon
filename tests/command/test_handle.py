@@ -22,32 +22,18 @@ from dosentelefon.command.post import Found
 from dosentelefon.command.settings import load_settings
 from dosentelefon.envelope import Message
 from dosentelefon.errors import CarrierDown, NotGiven, Refused
-from tests.command._home import SCRIPT, finish, start, words_of
+from tests.command._home import (
+    PROGRAMS,
+    SCRIPT,
+    finish,
+    send_all,
+    start,
+    texts_in,
+    words_of,
+    written,
+)
 
-PROGRAMS = Path(__file__).with_name("programs")
 UNITS = Path(__file__).parents[2] / "systemd"
-
-
-@pytest.fixture
-def diary(tmp_path, monkeypatch):
-    path = tmp_path / "diary"
-    path.touch()
-    monkeypatch.setenv("DIARY", str(path))
-    return path
-
-
-def written(diary):
-    return [json.loads(line) for line in diary.read_text().splitlines()]
-
-
-def texts_in(diary):
-    return [entry["message"]["text"] for entry in written(diary)]
-
-
-def send_all(home, *texts):
-    for text in texts:
-        home.write("anna", text)
-    home.run("anna", "deliver")
 
 
 def words(home, seconds, program):

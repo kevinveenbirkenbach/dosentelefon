@@ -15,9 +15,15 @@ message = json.loads(line)
 if message["kind"] == "parcel":
     parcels, name = HOME / "parcels", [message["sender"], message["id"]]
     parcels.mkdir(exist_ok=True)
-    words = [COMMAND, "take", "--settings", SETTINGS, *name, parcels / "-".join(name)]
+    file = parcels / "-".join([*name, message["text"].split()[0]])
+    words = [COMMAND, "take", "--settings", SETTINGS, *name, file]
     taken = subprocess.run(words, check=False)
     if taken.returncode:
         sys.exit(taken.returncode)
-with open(HOME / "messages.jsonl", "a") as file:
-    file.write(line)
+with open(HOME / "messages.jsonl", "a+b") as file:
+    file.seek(max(file.tell() - 1, 0))
+    if file.read() not in (b"", b"\n"):
+        file.write(b"\n")
+    file.write(line.encode())
+    file.flush()
+    os.fsync(file.fileno())

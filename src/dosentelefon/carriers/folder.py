@@ -6,8 +6,8 @@ from pathlib import Path
 from typing import Any
 
 from dosentelefon.carrier import last_names
-from dosentelefon.envelope import MOST_BYTES, most_in
-from dosentelefon.errors import CarrierDown, NotGiven, Refused, Spoiled
+from dosentelefon.envelope import MOST_BYTES, check_size, most_in
+from dosentelefon.errors import CarrierDown, NotGiven, Refused
 from dosentelefon.files import write_as
 
 
@@ -46,11 +46,7 @@ class FolderCarrier:
         return opens(self._take(box, name, most_in(name)))
 
     def _take(self, box: str, name: str, most: int) -> bytes:
-        data = self._read(box, name, most)
-        if len(data) > most:
-            size = "64 KiB" if most == MOST_BYTES else "64 MiB"
-            raise Spoiled(f"the file is over {size}")
-        return data
+        return check_size(self._read(box, name, most), most)
 
     def _read(self, box: str, name: str, most: int) -> bytes:
         """
