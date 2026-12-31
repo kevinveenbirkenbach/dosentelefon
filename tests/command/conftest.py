@@ -2,9 +2,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.carriers._host import Host, quoted
 from tests.carriers.webdav_server import PASSWORD, USER
-from tests.command._home import Home, call
+from tests.command._home import Home, Host, call, quoted
 
 
 @pytest.fixture
@@ -70,6 +69,14 @@ def cloud_home(tmp_path, webdav_place, key_files):
 @pytest.fixture(params=["home", "cloud_home"])
 def any_home(request):
     return request.getfixturevalue(request.param)
+
+
+@pytest.fixture
+def diary(tmp_path, monkeypatch):
+    path = tmp_path / "diary"
+    path.touch()
+    monkeypatch.setenv("DIARY", str(path))
+    return path
 
 
 @pytest.fixture

@@ -27,6 +27,7 @@ from dosentelefon.roles import Role, RoleList, key_name, sign_list
 
 DAY = 24 * 3600
 PAUSE = 10
+NAMES = 150
 TURN = 60
 INVITED = "invited"
 TEXTS = ("role", "word", "host", "host_key", "owner_key", "carrier", "adds", "reads")
@@ -102,14 +103,31 @@ def invited(device: Device, now: int) -> Iterator[tuple[str, str, int]]:
             yield path.name, facts["word"], facts["expiry"]
 
 
-def in_turn(device: Device) -> list[tuple[str, str, int]]:
+def in_turn(device: Device, listed: bool) -> list[tuple[str, str, int]]:
     """
+    Args:
+        listed: whether to return those on the list of the device or the others
     Returns:
         what invited does, in a random order, so that no guest always comes last
         behind others that stall
     """
-    found = list(invited(device, seconds_now()))
+    roles = device.role_list.roles
+    found = [
+        one for one in invited(device, seconds_now()) if (one[0] in roles) == listed
+    ]
     return secrets.SystemRandom().sample(found, len(found))
+
+
+def gives_names(carrier: WatchedCarrier) -> bool:
+    """
+    Returns: whether the names of all files came before other calls give up waiting
+    """
+    try:
+        carrier.list_all(time.monotonic() + NAMES)
+    except CarrierDown as reason:
+        say(f"the carrier does not answer: {reason}")
+        return False
+    return True
 
 
 def is_over(end: float) -> bool:
@@ -201,11 +219,12 @@ def take_in_all(
         the device with each one on its list that answered alone, and why
         others are not
     """
+    carrier, guests = device.carriers[carrier_name], in_turn(device, listed=False)
+    if guests and not gives_names(carrier):
+        return device, {Code.CARRIER_DOWN}
     end, troubles = time.monotonic() + TURN, set()
-    carrier = device.carriers[carrier_name].until(end)
-    for name, word, expiry in in_turn(device):
-        if name in device.role_list.roles:
-            continue
+    carrier = carrier.until(end)
+    for name, word, expiry in guests:
         if is_over(end):
             troubles.add(Code.CARRIER_DOWN)
             break
@@ -251,9 +270,7 @@ def hand_lists(
     """
     end, joined, down = time.monotonic() + TURN, 0, False
     carrier = carrier.until(end)
-    for name, _, _ in in_turn(device):
-        if name not in device.role_list.roles:
-            continue
+    for name, _, _ in in_turn(device, listed=True):
         if is_over(end):
             return joined, True
         try:

@@ -9,9 +9,8 @@ from dosentelefon.carriers.postbox import PostboxCarrier
 from dosentelefon.command import joining
 from dosentelefon.command.settings import WatchedCarrier
 from dosentelefon.errors import CarrierDown, Refused
-from tests.carriers._host import admit_when_asked
 from tests.carriers._link_server import LinkHandler
-from tests.command._home import finish
+from tests.command._home import admit_when_asked, finish
 
 
 def test_the_word_counts_once_and_only_for_its_role(host):
@@ -197,7 +196,7 @@ def test_admit_that_gave_one_list_only_in_time_says_so(host, monkeypatch, capsys
     assert joining.admit(asked) == 0
 
 
-@pytest.mark.parametrize("method", ["GET", "PUT"])
+@pytest.mark.parametrize("method", ["GET", "PUT", "PROPFIND"])
 def test_admit_ends_in_time_while_the_server_is_silent(host, monkeypatch, method):
     def silent(handler, *words):
         if handler.command == method:
@@ -210,11 +209,34 @@ def test_admit_ends_in_time_while_the_server_is_silent(host, monkeypatch, method
     leave, real, begin = threading.Event(), LinkHandler.answer, time.monotonic()
     with monkeypatch.context() as short:
         short.setattr(joining, "TURN", 2)
+        short.setattr(joining, "NAMES", 2)
         short.setattr(LinkHandler, "answer", silent)
         assert joining.admit(asked) == 5
         assert time.monotonic() - begin < 12
         leave.set()
     assert joining.admit(asked) == 0
+
+
+def test_admit_gets_to_every_guest_when_one_listing_takes_longer_than_its_turn(
+    host, monkeypatch
+):
+    def slow(handler, *words):
+        if handler.command == "PROPFIND":
+            time.sleep(1.5)
+        real(handler, *words)
+
+    for name in ("one", "two"):
+        path, _ = host.invite(f"{name}.json")
+        assert finish(host.join(path, name, 1)).code == 3
+    asked = SimpleNamespace(settings=host.settings, key=host.owner)
+    real = LinkHandler.answer
+    monkeypatch.setattr(LinkHandler, "answer", slow)
+    monkeypatch.setattr(joining, "TURN", 1)
+    monkeypatch.setattr("dosentelefon.carriers.webdav.SECONDS", 1)
+    monkeypatch.setattr("dosentelefon.carriers.postbox.FRESH", 0)
+    for _ in range(6):
+        joining.admit(asked)
+    assert len(list(host.root.glob("*.list"))) == 2
 
 
 def test_a_postbox_that_stalled_once_is_asked_again(monkeypatch):

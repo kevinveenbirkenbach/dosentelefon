@@ -135,6 +135,9 @@ class WatchedCarrier:
     def remove(self, box: str, name: str) -> None:
         self._ask(self._carrier.remove, box, name)
 
+    def list_all(self, end: float) -> None:
+        self._carrier.list_all(end)
+
     def found(self) -> None:
         self._carrier.found()
 

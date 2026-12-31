@@ -240,10 +240,13 @@ the next message has its turn, and the failed one comes again with the next call
 for long gives it again itself, after a minute at least. A program that takes over `--seconds` is
 stopped with all it started and counts as failed. The senders take turns. A message that was
 confirmed meanwhile, or whose sender lost the right, is not given. This is checked right before the
-program starts; a list you replace after that counts from the next message on.
+program starts; a list you replace after that counts from the next message on. When the file `seen`
+or `shown` in the folder of the device does not read for a while, the round goes on: a message whose
+turn comes while the file still does not read waits for a later call. No message counts as done
+because of it.
 
-After a crash a message can come twice; its `id` tells you. Your program gets messages only; a gap
-is written to standard error.
+After a crash, or when `deliver` uploads for more than five minutes meanwhile, a message can come
+twice; its `id` tells you. Your program gets messages only; a gap is written to standard error.
 
 On Linux, systemd can call `deliver` and `handle` every minute. Each has its own timer, so an answer
 goes out while your program still works. This needs `venv` and `dosentelefon` in your home folder and
@@ -263,8 +266,11 @@ path = "~/first/desk"
 
 The first program is [`examples/on-message`](examples/on-message). It adds each message to
 `~/messages.jsonl`. Before that it takes the parcel of the message and saves it in the folder
-`~/parcels` under the sender and the ID of the message, see [Parcels](#parcels). When it cannot take the parcel,
-it writes nothing, and the message comes again.
+`~/parcels` under the sender, the ID of the message and the sha256 that its text begins with, see
+[Parcels](#parcels). So a second parcel under the same ID lies beside the first one. When it cannot
+take the parcel, it writes nothing, and the message comes again. A full disk can cut a line off. The
+piece stays, the next message begins a line of its own, and the message of the piece comes again. So
+skip a line that is no JSON.
 
 Only your user can open what the program makes. It keeps every text and every parcel in the clear
 until you delete it. A role that may write to you can send parcel after parcel, so watch the free
@@ -288,6 +294,12 @@ Send Ben a message as above. Within a minute it stands in `~/messages.jsonl`.
 
 - Your program has another name? Change it in the line `ExecStart` of
   `~/.config/systemd/user/dosentelefon-handle.service` and run `systemctl --user daemon-reload`.
+- The same line gives your program 1500 seconds for each message. `take` may need 15 minutes for a
+  large parcel on a slow line, after it waited five for another call. While your program works, no
+  other message is given to it. If it takes no parcels, choose a lower number.
+- While `take` loads a parcel, `deliver` waits for it, five minutes at most. After that
+  `systemctl --user --failed` names `dosentelefon-deliver`, and your messages go out with a later
+  call.
 - `journalctl --user -u 'dosentelefon-*'` shows what happened. systemd puts words of its own behind
   the exit codes, such as `NOTIMPLEMENTED` behind 3. They mean nothing here.
 - `systemctl --user --failed` names `dosentelefon-deliver` while messages cannot be handed over, and
@@ -300,7 +312,10 @@ Send Ben a message as above. Within a minute it stands in `~/messages.jsonl`.
 1. `send` checks the message and keeps it on disk. `deliver` signs it, seals it and hands it to the
    first carrier of the recipient that takes it. Call `deliver` again when none did.
 2. `read` returns the messages that pass all checks, and the gaps in the numbers of each sender. The
-   same message comes again until you call `confirm` for it. `confirm` also removes its file.
+   same message comes again until you call `confirm` for it. `confirm` also removes its file. When
+   another message lies in its place by then, that one stays. In a folder and on a WebDAV server
+   without a postbox `confirm` looks first and then removes: a message that the same sender puts there
+   in the moment between goes without a word.
    After a long pause one `read` brings the newest 4 MiB of text of a sender only. Confirm them and
    read again; until then the older ones show as a gap. `scan` returns the same and keeps apart what
    is missing and what was not read yet. What a carrier that stops halfway did not give shows as a
@@ -375,7 +390,9 @@ Take an empty folder: the first `invite` marks it as a postbox, and `clean` empt
 five minutes apart. A file goes for its age or for a date in the future only when both clocks say so.
 When the server names no time, your clock alone tells the age, and files dated in the future stay.
 
-`admit` takes in guests for one minute at most, and then hands out lists for one minute at most.
+`admit` first asks for the names of all files in the postbox, for which a slow server may take two
+and a half minutes. Then it takes in guests for one minute at most, and hands out lists for one
+minute at most. Other calls on this device wait that long for their turn.
 When that was not enough, it ends with 5, and the next call goes on.
 When `join` ends before the host has answered, call it again with the same folder.
 
@@ -441,7 +458,8 @@ as well before the next call.
   limits this. The host of a postbox leaves mail signed with a key its list does not name among
   the 100 newest files of each sender, and removes older ones. So give the host the new list first.
 - **The folder of a device holds waiting messages in the clear.** Of a message you have read it
-  keeps the sha256 of the text until a day after the message expired. Only your user can open the
+  keeps the sha256 of the text. This goes with the first `read` or `handle` that finds a message a day
+  or more after the old one expired; while nobody writes to you, it stays. Only your user can open the
   folder. One program at a time may use it. The command waits for its turn by itself.
 - **Private keys are yours to keep.** The library never writes them anywhere. Only `keys new` writes
   one, into the file you name, and `join`, into `role.key` in the new folder.

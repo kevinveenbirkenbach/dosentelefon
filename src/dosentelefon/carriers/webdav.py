@@ -23,8 +23,8 @@ from urllib.parse import unquote, urlsplit
 from xml.etree import ElementTree
 
 from dosentelefon.carrier import last_names
-from dosentelefon.envelope import MOST_BYTES, most_in
-from dosentelefon.errors import CarrierDown, NotGiven, Refused, Spoiled
+from dosentelefon.envelope import MOST_BYTES, check_size, most_in
+from dosentelefon.errors import CarrierDown, NotGiven, Refused
 
 SECONDS = 30
 PARCEL_SECONDS = 900
@@ -186,6 +186,7 @@ class WebdavCarrier:
     clears = False
     removes = True
     clock: int | None = None
+    _patient = False
 
     def __init__(self, address: str, user: str, password: str) -> None:
         """
@@ -218,6 +219,16 @@ class WebdavCarrier:
         limited._end = end
         return limited
 
+    def patient(self) -> "WebdavCarrier":
+        """
+        Returns:
+            the same carrier, which lets the server be silent for as long as a large
+            answer may take
+        """
+        waiting = copy(self)
+        waiting._patient = True
+        return waiting
+
     def _left(self) -> float:
         left = self._end - monotonic()
         if left <= 0:
@@ -236,6 +247,8 @@ class WebdavCarrier:
         try:
             connect(connection, self._left())
             seconds = PARCEL_SECONDS if large else SECONDS
+            if self._patient:
+                connection.sock.settimeout(seconds)
             limit = Timer(min(seconds, self._left()), cut, [connection.sock])
             end = monotonic() + limit.interval
             limit.start()
@@ -314,10 +327,7 @@ class WebdavCarrier:
         if status != 200:
             kind = Refused if status in NO_FILE else NotGiven
             raise kind(f"the server answered {status}")
-        if len(data) > most:
-            size = "64 KiB" if most == MOST_BYTES else "64 MiB"
-            raise Spoiled(f"the file is over {size}")
-        return data
+        return check_size(data, most)
 
     def remove(self, box: str, name: str) -> None:
         demand(GONE, self.delete(f"{box}/{name}"))

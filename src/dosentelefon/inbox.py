@@ -377,13 +377,13 @@ def open_parcel(device: Device, message: Message, now: int) -> bytes:
     )
 
 
-def is_replaced(
+def has_to_stay(
     device: Device, carrier: Carrier, message: Message, digest: str, now: int
 ) -> bool:
     """
     Returns:
-        whether another message lies in the place of this one, or nobody can tell now;
-        it stays then, and the next read refuses it and says so
+        whether what lies in the place of this message has to stay: another message is
+        there, or nobody can tell now; the next read refuses it and says so
     """
     box = box_of(message.sender, message.recipient)
     name = file_name(message, device.key.verify_key)
@@ -426,5 +426,5 @@ def confirm(
     write_whole(device.folder / "seen", json.dumps(seen).encode())
     for carrier, removes in carriers:
         looks = digest and removes
-        if not looks or not is_replaced(device, carrier, message, digest, now):
+        if not looks or not has_to_stay(device, carrier, message, digest, now):
             drop_all(device, carrier, message)

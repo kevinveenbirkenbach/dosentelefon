@@ -279,6 +279,7 @@ def take(arguments: Namespace) -> Code:
             raise Refused(f"message {id} of {sender} brought no parcel")
         message = inbox.read_again(device, known, now, facts.get(DIGEST))
         save(arguments.file, inbox.open_parcel(device, message, now))
+        remember(device, [message], now)
         note_taken(device, sender, id)
     return Code.DONE
 

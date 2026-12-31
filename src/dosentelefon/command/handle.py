@@ -134,11 +134,17 @@ def what_becomes_of(settings: Settings, message: Message) -> str:
     """
     Args:
         message: one that the program had in hand; nothing here waits for another call
+    Returns:
+        the words for it: it is confirmed, has expired or comes again, and that it may
+        come again while the file seen does not read
     """
-    seen = json.loads((settings.folder / "seen").read_bytes())
+    seen, comes = {}, "may come again"
+    with suppress(OSError, ValueError):
+        seen = json.loads((settings.folder / "seen").read_bytes())
+        comes = "comes again"
     if message.id in confirmed_from(seen, message.sender):
         return CONFIRMED
-    return "has expired" if message.expiry <= seconds_now() else "comes again"
+    return "has expired" if message.expiry <= seconds_now() else comes
 
 
 def has_left(settings: Settings, message: Message) -> bool:
@@ -188,7 +194,7 @@ class Handler:
                 say(f"{self._program} did not take the parcel, so {name} comes again")
                 return False
             take_as_done(self._settings, message)
-        except (OSError, Refused) as error:
+        except (OSError, ValueError, Refused) as error:
             confirmed = what_becomes_of(self._settings, message) == CONFIRMED
             then = CONFIRMED if confirmed else "was not confirmed and may come again"
             say(f"{name} was taken and {then}: {error}")
@@ -202,7 +208,7 @@ class Handler:
         """
         try:
             over = why_over(self._settings, message)
-        except (OSError, Refused) as error:
+        except (OSError, ValueError, Refused) as error:
             say(f"{name_of(message)} is not given: {error}")
             return False
         if over:
@@ -242,9 +248,16 @@ class Handler:
     def _look_again(self, messages: list[Message]) -> list[Message]:
         """
         Args:
-            messages: those in hand; they stay when a carrier does not answer now
+            messages: those in hand; they stay when a carrier does not answer now, or
+                when a file of this device does not read before each had its turn
         """
-        found = self._look()
+        try:
+            found = self._look()
+        except (OSError, ValueError) as error:
+            if not self._has_new(messages):
+                raise
+            say(f"the look for newer messages did not work: {error}")
+            return messages
         if found.complete:
             return found.messages
         both = [*messages, *found.messages]
